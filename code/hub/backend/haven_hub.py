@@ -15,6 +15,10 @@ stream (http://<node>:81/stream) open all the time and runs the BOS detector on 
 plume plus a high CO or methane reading puts that room at "danger", which also goes back
 to the node as {"alarm": 2}; either one alone is "attention" ({"alarm": 1}). If the hub is down, the node runs the same detector itself.
 
+The one exception is sustained CO: CO is rarely visible to BOS, so a CO exposure score
+(concentration x time, scaled to UL 2034's alarm points, see CO_DOSE_POINTS) can reach
+"danger" without a plume.
+
 Setup (pi/setup.sh does this):
   sudo apt install python3-opencv python3-numpy
   python3 -m venv --system-site-packages ~/haven && source ~/haven/bin/activate
@@ -26,6 +30,7 @@ polls /api/state every 1-2 s. The room page shows <img src="{stream_url}">, whic
 the hub's relay of the camera with the plume overlay.
 """
 import logging
+import math
 import os
 import threading
 import time
@@ -101,6 +106,21 @@ PM_SMOOTHING = 0.2      # exponential smoothing on PM2.5 (the AQI itself is a 24
 # No reading (warming up / offline) from the confirming sensors does not confirm.
 CONFIRM_METRICS = ("co", "ch4_ratio")
 CONFIRM_AT = "attention"
+
+# Exception: sustained CO reaches GET OUT on its own, scaled by concentration and time.
+# The plume+gas gate exists because BOS misreads; the CO sensor does not need the camera,
+# and diffuse CO at room temperature bends light too little for BOS to see.
+# Every reading adds (seconds since the last reading) / T(ppm) to an exposure score, and
+# GET OUT fires at 1.0 while CO is still at attention or above. T(ppm) passes through the
+# EARLIEST alarm time UL 2034 allows at each of its test points (70 ppm: 60-240 min,
+# 150 ppm: 10-50 min, 400 ppm: 4-15 min), interpolated on log-log axes and held at the
+# last point above 400 ppm. Below 70 ppm the score decays with the room-air half-life of
+# carboxyhemoglobin (published values: about 3-6 h), so a repeat exposure re-escalates sooner.
+# Methane stays gated: the SEN0565 is qualitative only (DFRobot wiki).
+# Keep in sync with CO_DOSE_* in haven_gas_node.ino.
+CO_DOSE_POINTS = ((70, 60.0), (150, 10.0), (400, 4.0))   # (ppm, minutes to GET OUT at that level)
+CO_DOSE_HALF_LIFE_MIN = 240.0
+CO_DOSE_MAX_STEP_S = 10.0   # a gap in readings never counts as more exposure than this
 BOS_PARAMS = {}         # overrides for bos.DEFAULTS, e.g. {"k_sigma": 6.0}
 STREAM_STALE_S = 5      # no frame this long = camera stream down
 CAMERA_GRACE_S = 15     # time to open a new camera stream before it counts as a fault
@@ -226,6 +246,35 @@ def classify(key, value):
     return level
 
 
+def co_minutes_to_danger(ppm):
+    """Minutes of steady exposure at this CO level before GET OUT; None below the first point."""
+    pts = CO_DOSE_POINTS
+    if ppm < pts[0][0]:
+        return None
+    if ppm >= pts[-1][0]:
+        return pts[-1][1]
+    for (c0, t0), (c1, t1) in zip(pts, pts[1:]):
+        if ppm < c1:
+            f = math.log(ppm / c0) / math.log(c1 / c0)
+            return math.exp(math.log(t0) + f * (math.log(t1) - math.log(t0)))
+    return pts[-1][1]
+
+
+def update_co_dose(dev, co, now):
+    """Advance a gas node's CO exposure score by the time since its last reading."""
+    last = dev.get("co_dose_t")
+    dev["co_dose_t"] = now
+    dose = dev.get("co_dose", 0.0)
+    if last is not None:
+        dt = max(0.0, now - last)
+        minutes = co_minutes_to_danger(co) if isinstance(co, (int, float)) else None
+        if minutes:
+            dose += min(dt, CO_DOSE_MAX_STEP_S) / (minutes * 60)
+        else:   # below 70 ppm, warming up or no reading
+            dose *= 0.5 ** (dt / (CO_DOSE_HALF_LIFE_MIN * 60))
+    dev["co_dose"] = dose
+
+
 def bar_fill(key, value):
     lo, hi = METRICS[key]["scale"]
     return round(max(0.0, min(1.0, (value - lo) / (hi - lo))), 3)
@@ -245,18 +294,24 @@ def room_state(room_id, now):
     state = dict(id=room_id, name=ROOM_NAMES.get(room_id, room_id), level="no_device",
                  label=LABELS["no_device"], alarm=0, fill=0.0, degraded=False,
                  stream_url=None, streaming=False, camera=None, plume=False, metrics=[],
-                 worst_metric=None)
+                 worst_metric=None, co_exposure=0.0)
     if not devs:
         return state
 
     worst, alarm, fill, any_live = "clear", 0, 0.0, False
     worst_metric = None
     confirm_level, confirm_key = "clear", None
+    co_exposure, co_sustained = 0.0, False
     for dev_id, dev in devs:
         live = (now - dev.get("last_seen", 0)) < STALE_S
         any_live = any_live or live
         if not live:
             state["degraded"] = True
+        if live and "co_dose" in dev:
+            co = dev.get("metrics", {}).get("co")
+            co_exposure = max(co_exposure, dev["co_dose"])
+            if dev["co_dose"] >= 1.0 and isinstance(co, (int, float)) and co >= METRICS["co"]["attention"]:
+                co_sustained = True
         cam = CAMERAS.get(dev_id)
         if live and cam and cam.url:
             # The dashboard shows the hub's relay (camera + plume overlay), not the node itself
@@ -297,6 +352,11 @@ def room_state(room_id, now):
         worst, worst_metric = "danger", "plume"
         alarm = 2
         state["confirmed_by"] = confirm_key
+    elif co_sustained:
+        # Sustained CO: GET OUT without a plume (see CO_DOSE_POINTS)
+        worst, worst_metric = "danger", "co"
+        alarm = 2
+        state["confirmed_by"] = "co_exposure"
     else:
         # One signal on its own is never GET OUT
         if worst == "danger":
@@ -311,6 +371,7 @@ def room_state(room_id, now):
     state["alarm"] = alarm if any_live else 0
     state["fill"] = fill
     state["worst_metric"] = worst_metric
+    state["co_exposure"] = round(co_exposure, 3)   # 1.0 = sustained-CO GET OUT
     return state
 
 
@@ -352,6 +413,8 @@ def ingest():
             prev = dev["ema"].get("pm25")
             metrics["pm25"] = pm if prev is None else prev + PM_SMOOTHING * (pm - prev)
             dev["ema"]["pm25"] = metrics["pm25"]
+        if "co" in metrics:
+            update_co_dose(dev, metrics["co"], now)
         dev.update(room=room, kind=d.get("kind"), ip=d.get("ip") or request.remote_addr,
                    stream=d.get("stream"), streaming=d.get("streaming"),
                    local_level=d.get("local_level"), sensor_ok=d.get("sensor_ok"),

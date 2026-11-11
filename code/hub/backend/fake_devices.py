@@ -14,6 +14,7 @@ around 50-60 s, clear again by 75 s. Methane reports "warming" for the first 20 
   python fake_devices.py --hub localhost:8010  # Mac test port
   python fake_devices.py --no-co               # camera plumes only
   python fake_devices.py --no-plume            # gas readings only
+  python fake_devices.py --no-plume --co-hold 400   # sustained CO, no plume: GET OUT after ~4 min
   python fake_devices.py --room kitchen --no-aqi
 """
 import argparse
@@ -111,6 +112,8 @@ def post(hub, body):
 
 
 def co_ppm(t):
+    if OPTS.co_hold is not None:
+        return max(0.0, OPTS.co_hold + random.uniform(-1, 1))
     if not OPTS.co:
         return random.uniform(0, 2)
     s = t % 90
@@ -132,8 +135,10 @@ def main():
     ap.add_argument("--no-gas", action="store_true")
     ap.add_argument("--no-plume", action="store_true", help="camera never shows a plume")
     ap.add_argument("--no-co", action="store_true", help="no CO episodes")
+    ap.add_argument("--co-hold", type=float, metavar="PPM",
+                    help="hold CO steady at this level (sustained-CO test: 400 ppm reaches GET OUT in about 4 min)")
     a = ap.parse_args()
-    OPTS.plume, OPTS.co = not a.no_plume, not a.no_co
+    OPTS.plume, OPTS.co, OPTS.co_hold = not a.no_plume, not a.no_co, a.co_hold
 
     stream = None
     if not a.no_gas:

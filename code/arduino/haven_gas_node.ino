@@ -21,8 +21,9 @@
 //   Every 2 s the node POSTs readings to the hub. The hub replies with
 //   {"alarm": 0|1|2} for this room (0 clear, 1 attention, 2 danger).
 //   Danger needs both a plume on camera and CO or CH4 at attention or worse; either
-//   alone is attention. The node applies the same rule locally. Output level =
-//   max(combineLevels(local gas, local plume), hub level while reachable, manual test).
+//   alone is attention. Exception: sustained CO (exposure score, see CO_DOSE_*) is
+//   danger on its own. The node applies the same rules locally. Output level =
+//   max(localLevel(), hub level while reachable, manual test).
 //   If the hub stops answering for 15 s, the local levels alone drive the alarm.
 //
 // Arduino IDE settings
@@ -79,6 +80,17 @@ const float CO_ATTENTION_PPM  = 30.0f;
 const float CO_DANGER_PPM     = 70.0f;
 const float CH4_ATTENTION_RATIO = 1.5f;   // placeholder: calibrate from your bench test
 const float CH4_DANGER_RATIO    = 2.0f;   // placeholder: calibrate from your bench test
+
+// Sustained CO reaches GET OUT without a plume. Each reading adds (seconds since the last
+// reading) / T(ppm) to an exposure score; GET OUT at 1.0 while CO is at attention or above.
+// T passes through the earliest alarm times UL 2034 allows (70 ppm 60 min, 150 ppm 10 min,
+// 400 ppm 4 min), log-log interpolated, held at 4 min above 400 ppm. Below 70 ppm the score
+// decays with the COHb room-air half-life. Keep in sync with CO_DOSE_* in haven_hub.py.
+const float CO_DOSE_PPM[] = {70.0f, 150.0f, 400.0f};
+const float CO_DOSE_MIN[] = {60.0f, 10.0f, 4.0f};
+const int   CO_DOSE_N     = sizeof(CO_DOSE_PPM) / sizeof(CO_DOSE_PPM[0]);
+const float CO_DOSE_HALF_LIFE_MIN = 240.0f;
+const float CO_DOSE_MAX_STEP_S    = 10.0f;   // a gap in readings never counts as more exposure than this
 
 // Timing
 const uint32_t POST_INTERVAL_MS = 2000;
@@ -142,6 +154,9 @@ float ch4Ratio = NAN;
 bool  ch4Ready = false;
 float ch4BaseSum = 0.0f;
 int   ch4BaseCount = 0;
+float coDose = 0.0f;                  // CO exposure score, 1.0 = sustained-CO GET OUT
+uint32_t lastDoseMs = 0;
+volatile bool coSustained = false;
 
 // Alarm state
 volatile int hubLevel = 0;
@@ -198,8 +213,13 @@ int combineLevels(int gas, bool plume) {
   return 0;
 }
 
+// The node's own verdict: the plume rule above, plus sustained CO on its own
+int localLevel() {
+  return coSustained ? 2 : combineLevels(gasLevel, plumeLocal);
+}
+
 int currentLevel() {
-  int lvl = combineLevels(gasLevel, plumeLocal);
+  int lvl = localLevel();
   if (hubAlive()) lvl = max(lvl, (int)hubLevel);
   if (testUntil != 0 && (int32_t)(testUntil - millis()) > 0) lvl = max(lvl, (int)testLevel);
   return lvl;
@@ -512,14 +532,14 @@ static esp_err_t streamHandler(httpd_req_t* req) {
 }
 
 static esp_err_t statusHandler(httpd_req_t* req) {
-  char buf[400];
+  char buf[480];
   snprintf(buf, sizeof buf,
-           "{\"co\":%.1f,\"co_ok\":%s,\"ch4_mv\":%.0f,\"ch4_ratio\":%.2f,\"ch4_ready\":%s,"
+           "{\"co\":%.1f,\"co_ok\":%s,\"co_dose\":%.3f,\"co_sustained\":%s,\"ch4_mv\":%.0f,\"ch4_ratio\":%.2f,\"ch4_ready\":%s,"
            "\"hub_level\":%d,\"gas_level\":%d,\"active_level\":%d,\"stream_clients\":%d,"
            "\"camera\":%s,\"mode\":\"%s\",\"bos_usable\":%d,\"bos_active\":%d,\"bos_cluster\":%d,"
            "\"bos_max\":%.2f,\"plume_local\":%s}",
-           isnan(coPpm) ? -1.0f : coPpm, coOk ? "true" : "false",
-           isnan(ch4Mv) ? -1.0f : ch4Mv, isnan(ch4Ratio) ? -1.0f : ch4Ratio,
+           isnan(coPpm) ? -1.0f : coPpm, coOk ? "true" : "false", (double)coDose,
+           coSustained ? "true" : "false", isnan(ch4Mv) ? -1.0f : ch4Mv, isnan(ch4Ratio) ? -1.0f : ch4Ratio,
            ch4Ready ? "true" : "false", hubLevel, gasLevel, currentLevel(), streamClients,
            cameraOk ? "true" : "false", localMode ? "fallback" : "hub", usableCount, statActive,
            statCluster, (double)statMax, plumeLocal ? "true" : "false");
@@ -623,6 +643,35 @@ void readCH4() {
   ch4Ratio = ch4Ready ? ch4Mv / ch4Baseline : NAN;
 }
 
+// Minutes of steady exposure at this CO level before GET OUT; NAN below the first point
+float coMinutesToDanger(float ppm) {
+  if (isnan(ppm) || ppm < CO_DOSE_PPM[0]) return NAN;
+  if (ppm >= CO_DOSE_PPM[CO_DOSE_N - 1]) return CO_DOSE_MIN[CO_DOSE_N - 1];
+  for (int i = 0; i < CO_DOSE_N - 1; i++) {
+    if (ppm < CO_DOSE_PPM[i + 1]) {
+      float f = logf(ppm / CO_DOSE_PPM[i]) / logf(CO_DOSE_PPM[i + 1] / CO_DOSE_PPM[i]);
+      return expf(logf(CO_DOSE_MIN[i]) + f * (logf(CO_DOSE_MIN[i + 1]) - logf(CO_DOSE_MIN[i])));
+    }
+  }
+  return CO_DOSE_MIN[CO_DOSE_N - 1];
+}
+
+// Called after every CO reading
+void updateCoDose() {
+  uint32_t now = millis();
+  float dt = lastDoseMs ? (now - lastDoseMs) / 1000.0f : 0.0f;
+  lastDoseMs = now ? now : 1;
+  bool valid = coOk && now >= SENSOR_WARMUP_MS && !isnan(coPpm);
+  float minutes = valid ? coMinutesToDanger(coPpm) : NAN;
+  if (!isnan(minutes)) coDose += min(dt, CO_DOSE_MAX_STEP_S) / (minutes * 60.0f);
+  else coDose *= powf(0.5f, dt / (CO_DOSE_HALF_LIFE_MIN * 60.0f));   // below 70 ppm, warming or no reading
+  bool was = coSustained;
+  coSustained = valid && coDose >= 1.0f && coPpm >= CO_ATTENTION_PPM;
+  if (coSustained != was)
+    Serial.printf("%s sustained CO %s: %.0f ppm, exposure %.2f\n", coSustained ? ">>>" : "<<<",
+                  coSustained ? "GET OUT" : "clear", coPpm, coDose);
+}
+
 int computeGasLevel() {
   int lvl = 0;
   bool coWarm = millis() >= SENSOR_WARMUP_MS;
@@ -716,7 +765,7 @@ void postToHub() {
            "\"stream\":%s,\"streaming\":%d,\"local_level\":%d,\"mode\":\"%s\",\"bos_usable\":%d,"
            "\"metrics\":{\"co\":%s,\"ch4_mv\":%s,\"ch4_ratio\":%s}}",
            DEVICE_ID, ROOM_ID, ip.c_str(), stream, streamClients,
-           combineLevels(gasLevel, plumeLocal), localMode ? "fallback" : "hub", usableCount,
+           localLevel(), localMode ? "fallback" : "hub", usableCount,
            sCo, sMv, sRatio);
   Serial.println(body);
 
@@ -752,6 +801,7 @@ void hubTask(void*) {
     uint32_t t0 = millis();
     ensureWifi();
     readCO();
+    updateCoDose();
     readCH4();
     gasLevel = computeGasLevel();
     postToHub();

@@ -61,7 +61,15 @@ Copies of all the code are in `code/` next to this file.
 - **GET OUT / danger / alarm 2** fires only when **BOS sees a plume AND CO or methane is at "attention" or above.**
 - A plume alone, or high gas alone, gives **attention** (alarm 1), not GET OUT.
 - Implemented in the hub (`CONFIRM_METRICS = ("co","ch4_ratio")`, `CONFIRM_AT = "attention"`) and in the node (`combineLevels()`).
-- ⚠️ Open question: with this rule, very high CO with no visible plume never triggers GET OUT. Claude offered a CO-only exception (e.g. CO ≥ 70 ppm escalates on its own). The user hasn't decided.
+- **Why the gate exists (user decision):** BOS misreads (people walking in frame, etc.), so "seeing" needs "sensing" to confirm it. The gate is there to stop false alarms from BOS, which is meant for gases that BOS/OGI cameras can see.
+- **Exception, sustained CO (decided 2026-11-11):** CO goes to GET OUT on its own, scaled by concentration and time, because exposure effects scale with both, and diffuse CO is rarely visible to BOS.
+  - Each reading adds (seconds since the last reading) / T(ppm) to an exposure score. GET OUT fires at 1.0 while CO is still ≥ 30 ppm, and clears when CO drops below 30 ppm.
+  - T(ppm) passes through the **earliest** alarm time UL 2034 allows at each test point: 70 ppm 60 min (UL window 60-240), 150 ppm 10 min (10-50), 400 ppm 4 min (4-15). It is log-log interpolated between points and held at 4 min above 400 ppm.
+  - Below 70 ppm (or while warming up or offline) the score decays with a 240 min half-life, the room-air COHb half-life, which published sources put at about 3-6 h. A repeat exposure therefore re-escalates sooner.
+  - A gap in readings counts as at most 10 s of exposure.
+  - Hub: `CO_DOSE_*`, `update_co_dose()`, and `co_exposure` in each room of `/api/state`. Node: `CO_DOSE_*`, `updateCoDose()`, `localLevel()`, and `co_dose` in `/status`. Keep the two in sync.
+  - **Methane stays gated:** the SEN0565 is qualitative only (DFRobot wiki).
+  - Test on the Mac: `python backend/fake_devices.py --hub localhost:8010 --no-plume --co-hold 400` gives GET OUT after about 4 min.
 
 **Thresholds** (in `haven_hub.py` METRICS):
 - CO: attention 30 ppm, danger 70 ppm (UL 2034 points).
@@ -129,7 +137,9 @@ Copies of all the code are in `code/` next to this file.
    - walking past doesn't trigger;
    - sensitivity is OK;
    - a real plume plus CO/CH4 gives GET OUT.
-6. Decide on the CO-only escalation (see the alarm rule above).
+6. ~~Decide on the CO-only escalation~~: decided and implemented (see the alarm rule above). It needs the hub files copied to the Pi and the gas node re-flashed.
+
+**Update, later on 2026-11-11:** the user reported that everything is working, i.e. items 1-5 above were resolved on the hardware. The code is now in GitHub (`ainohaha/haven-sense`).
 
 ## 5. History (short)
 
@@ -141,4 +151,5 @@ Copies of all the code are in `code/` next to this file.
   - Fixed BOS false alarms: frozen-change re-learn, motion rejection, 2 s confirm.
   - New alarm rule (plume + gas).
   - Square, flipped camera; plain/fullscreen buttons; whole-view BOS; lower sensitivity.
-  - Blocked on getting the update onto the Pi: the Mac can't join the WPA3 hotspot.
+  - Blocked on getting the update onto the Pi: the Mac can't join the WPA3 hotspot. Later resolved.
+  - Code pushed to GitHub. Sustained-CO escalation added to hub and node (exposure score on UL 2034 points); node compiles for XIAO_ESP32S3 core 3.3.2 with OPI PSRAM.

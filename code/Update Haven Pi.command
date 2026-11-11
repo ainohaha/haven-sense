@@ -18,7 +18,7 @@ COPYFILE_DISABLE=1 tar --no-mac-metadata -czf - backend/haven_hub.py backend/bos
   || { echo "Copy FAILED (see the message above)."; done_wait 1; }
 
 echo "2/3 Checking the Pi has the new version..."
-if ssh "${SSHOPT[@]}" "$PI" 'grep -q watch_whole_view ~/haven_hub/backend/bos.py && grep -q raw_viewers ~/haven_hub/backend/haven_hub.py'; then
+if ssh "${SSHOPT[@]}" "$PI" 'grep -q watch_whole_view ~/haven_hub/backend/bos.py && grep -q raw_viewers ~/haven_hub/backend/haven_hub.py && grep -q CO_DOSE_POINTS ~/haven_hub/backend/haven_hub.py'; then
   echo "    OK: new version is on the Pi"
 else
   echo "    The files didn't land. Paste this window to Claude."; done_wait 1
