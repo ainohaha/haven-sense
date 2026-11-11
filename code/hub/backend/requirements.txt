@@ -1,0 +1,3 @@
+flask>=3.0
+# OpenCV + NumPy come from apt on the Pi (python3-opencv python3-numpy, venv with
+# --system-site-packages). On a laptop: pip install opencv-python-headless numpy

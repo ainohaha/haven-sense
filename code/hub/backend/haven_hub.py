@@ -1,0 +1,440 @@
+#!/usr/bin/env python3
+"""
+Haven hub (Raspberry Pi 5)
+
+  POST /api/ingest        devices send readings; reply is {"alarm": 0|1|2} for that device's room
+  GET  /api/state         everything the dashboard home screen needs (overall + every room)
+  GET  /api/room/<id>     one room: metric cards + live stream URL for the room page
+  GET  /api/devices       raw per-device data (+ camera / BOS status for gas nodes)
+  GET  /video/<device>.mjpg  the gas node's camera with the plume overlay (room page);
+                             add ?raw=1 for the plain camera
+  POST /api/reref/<device>   re-learn the still scene for that camera
+
+Gas plume detection (BOS, bos.py): for every gas node the hub keeps the node's camera
+stream (http://<node>:81/stream) open all the time and runs the BOS detector on it. A
+plume plus a high CO or methane reading puts that room at "danger", which also goes back
+to the node as {"alarm": 2}; either one alone is "attention" ({"alarm": 1}). If the hub is down, the node runs the same detector itself.
+
+Setup (pi/setup.sh does this):
+  sudo apt install python3-opencv python3-numpy
+  python3 -m venv --system-site-packages ~/haven && source ~/haven/bin/activate
+  pip install flask
+  python haven_hub.py
+
+The dashboard (../dist, built with `pnpm build`) is served at http://<pi>:5000/ and
+polls /api/state every 1-2 s. The room page shows <img src="{stream_url}">, which is
+the hub's relay of the camera with the plume overlay.
+"""
+import logging
+import os
+import threading
+import time
+import urllib.request
+
+import cv2
+import numpy as np
+from flask import Flask, Response, jsonify, request, send_from_directory
+
+from bos import BOSDetector
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
+log = logging.getLogger("haven")
+
+DIST = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "dist")
+app = Flask(__name__, static_folder=DIST, static_url_path="")
+LOCK = threading.Lock()
+DEVICES = {}            # device_id -> dict
+STALE_S = 15            # a device silent this long is treated as offline
+
+ROOMS = [
+    ("main_bedroom", "Main bedroom"),
+    ("kids_bedroom", "Kid's bedroom"),
+    ("kitchen", "Kitchen"),
+    ("utility_room", "Utility room"),
+]
+ROOM_NAMES = dict(ROOMS)
+
+SEVERITY = ["clear", "fair", "attention", "danger"]
+LABELS = {
+    "clear": "Clear", "fair": "Fair", "attention": "Needs attention", "danger": "Danger",
+    "offline": "Offline", "warming": "Warming up", "no_device": "No sensor",
+}
+ALARM_FROM_LEVEL = {"clear": 0, "fair": 0, "attention": 1, "danger": 2}
+
+# ---------------------------------------------------------------------------
+# Thresholds: value >= threshold moves the metric into that level.
+# "scale" sets how full the bar is drawn (low, high). "alarms" decides whether
+# this metric can trigger the node's LED and speaker.
+# Sources and status of each line are in the chat notes; PLACEHOLDER lines
+# are not from a standard and need your calibration or a cited source.
+# ---------------------------------------------------------------------------
+METRICS = {
+    "ch4_ratio": dict(label="Natural gas", short="gas", sub="Methane, relative to clean-air baseline",
+                      unit="x baseline", fair=1.2, attention=1.5, danger=2.0,       # PLACEHOLDER
+                      scale=(1.0, 3.0), alarms=True),
+    "co": dict(label="Carbon monoxide", short="CO", sub="CO", unit="ppm",
+               fair=None, attention=30, danger=70,                                   # UL 2034 points
+               scale=(0, 150), alarms=True),
+    "co2": dict(label="Stuffiness", short="CO2", sub="CO2", unit="ppm",
+                fair=1000, attention=1500, danger=5000,                              # PLACEHOLDER
+                scale=(400, 2000), alarms=True),
+    "voc": dict(label="Chemical fumes", short="chemical fume", sub="VOC index, 100 = your home's usual",
+                unit="", fair=200, attention=250, danger=350,                        # vendor interpretation
+                scale=(0, 500), alarms=True),
+    "nox": dict(label="Combustion fumes", short="combustion fume", sub="NOx index", unit="",
+                fair=20, attention=50, danger=150,                                   # PLACEHOLDER
+                scale=(0, 250), alarms=True),
+    "pm25": dict(label="Fine particles", short="particle", sub="PM2.5", unit="ug/m3",
+                 fair=9.1, attention=35.5, danger=55.5,                              # EPA AQI breakpoints
+                 scale=(0, 75), alarms=True),
+}
+
+# Values the SEN6x uses to mean "not available yet"
+INVALID_AT_OR_ABOVE = {"pm25": 6553.0, "voc": 3276.0, "nox": 3276.0, "co2": 65535}
+PM_SMOOTHING = 0.2      # exponential smoothing on PM2.5 (the AQI itself is a 24 h average)
+
+# ---------------------------------------------------------------------------
+# Gas plume detection (BOS) on each gas node's camera
+# ---------------------------------------------------------------------------
+# GET OUT (danger, node alarm 2) needs BOTH: gas seen on the camera (BOS) AND one of the
+# confirming sensors at CONFIRM_AT or worse. Either alone = attention (one chirp, yellow).
+# No reading (warming up / offline) from the confirming sensors does not confirm.
+CONFIRM_METRICS = ("co", "ch4_ratio")
+CONFIRM_AT = "attention"
+BOS_PARAMS = {}         # overrides for bos.DEFAULTS, e.g. {"k_sigma": 6.0}
+STREAM_STALE_S = 5      # no frame this long = camera stream down
+CAMERA_GRACE_S = 15     # time to open a new camera stream before it counts as a fault
+OVERLAY_FPS = 10
+CAMERAS = {}            # device_id -> Camera
+
+
+def placeholder_jpeg(text):
+    img = np.full((480, 480, 3), 40, np.uint8)
+    cv2.putText(img, text, (16, 250), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (220, 220, 220), 2, cv2.LINE_AA)
+    return cv2.imencode(".jpg", img)[1].tobytes()
+
+
+class Camera:
+    """One gas node's camera: a worker thread pulls its stream and runs BOS on it."""
+
+    def __init__(self, device_id):
+        self.id = device_id
+        self.url = None
+        self.detector = BOSDetector(BOS_PARAMS)
+        self.status = self.detector.status()
+        self.created = time.time()
+        self.last_frame = 0.0
+        self.fps = 0.0
+        self.jpeg = placeholder_jpeg("Connecting to the camera...")
+        self.jpeg_seq = 0
+        self.viewers = 0
+        self.raw_jpeg = self.jpeg   # the node's own frame, no overlay (dashboard "Plain camera")
+        self.raw_seq = 0
+        self.raw_viewers = 0
+        self.reref = False
+        threading.Thread(target=camera_worker, args=(self,), daemon=True, name=f"cam-{device_id}").start()
+
+    @property
+    def streaming(self):
+        return time.time() - self.last_frame < STREAM_STALE_S
+
+    @property
+    def plume(self):
+        return self.streaming and self.status["alarm"]
+
+    @property
+    def faulty(self):
+        return not self.streaming and time.time() - self.created > CAMERA_GRACE_S
+
+    def summary(self):
+        return dict(streaming=self.streaming, plume=self.plume, fps=round(self.fps, 1),
+                    phase=self.status["phase"], usable=self.status["usable"], textured=self.status.get("textured", 0),
+                    cluster=self.status["cluster"], max_ratio=round(self.status["max_ratio"], 2),
+                    disturbed=self.status["disturbed"], moving=bool(self.status.get("moving")))
+
+
+def read_mjpeg(url):
+    """Yield JPEG bytes from a multipart MJPEG stream (uses each part's Content-Length)."""
+    with urllib.request.urlopen(url, timeout=5) as r:
+        while True:
+            line = r.readline()
+            if not line:
+                raise ConnectionError("stream closed")
+            if line.lower().startswith(b"content-length:"):
+                n = int(line.split(b":", 1)[1])
+                while r.readline().strip():   # rest of the part headers
+                    pass
+                yield r.read(n)
+
+
+def camera_worker(cam):
+    det = cam.detector
+    while True:
+        url = cam.url
+        if not url:
+            time.sleep(1)
+            continue
+        try:
+            log.info("%s: opening %s", cam.id, url)
+            det.reset()   # new connection: the scene may have changed, re-learn it
+            last_overlay = 0.0
+            frames, fps_t0 = 0, time.time()
+            for jpg in read_mjpeg(url):
+                if cam.url != url:
+                    break
+                gray = cv2.imdecode(np.frombuffer(jpg, np.uint8), cv2.IMREAD_GRAYSCALE)
+                if gray is None:
+                    continue
+                if cam.reref:
+                    cam.reref = False
+                    det.reset()
+                was = cam.plume
+                cam.status = det.process(gray)
+                cam.last_frame = now = time.time()
+                if cam.plume != was:
+                    log.info("%s: %s", cam.id, ">>> PLUME" if cam.plume else "<<< plume clear")
+
+                frames += 1
+                if now - fps_t0 >= 2:
+                    cam.fps, frames, fps_t0 = frames / (now - fps_t0), 0, now
+                if cam.raw_viewers > 0:
+                    cam.raw_jpeg = jpg
+                    cam.raw_seq += 1
+                if cam.viewers > 0 and now - last_overlay >= 1 / OVERLAY_FPS:
+                    last_overlay = now
+                    cam.jpeg = cv2.imencode(".jpg", det.overlay(gray), [cv2.IMWRITE_JPEG_QUALITY, 80])[1].tobytes()
+                    cam.jpeg_seq += 1
+        except Exception as e:  # node rebooting, Wi-Fi drop, timeout...
+            log.info("%s: camera stream error: %s", cam.id, e)
+        if det.alarm:
+            # Can't see the scene any more; the node falls back to its own detection
+            det.alarm = False
+            cam.status = det.status()
+        cam.jpeg = cam.raw_jpeg = placeholder_jpeg("Camera offline - reconnecting...")
+        cam.jpeg_seq += 1
+        cam.raw_seq += 1
+        time.sleep(2)
+
+
+def classify(key, value):
+    m = METRICS[key]
+    level = "clear"
+    for name in ("fair", "attention", "danger"):
+        t = m[name]
+        if t is not None and value >= t:
+            level = name
+    return level
+
+
+def bar_fill(key, value):
+    lo, hi = METRICS[key]["scale"]
+    return round(max(0.0, min(1.0, (value - lo) / (hi - lo))), 3)
+
+
+def clean_metrics(raw):
+    out = {}
+    for key, val in raw.items():
+        if isinstance(val, (int, float)) and key in INVALID_AT_OR_ABOVE and val >= INVALID_AT_OR_ABOVE[key]:
+            val = None
+        out[key] = val
+    return out
+
+
+def room_state(room_id, now):
+    devs = [(dev_id, d) for dev_id, d in DEVICES.items() if d.get("room") == room_id]
+    state = dict(id=room_id, name=ROOM_NAMES.get(room_id, room_id), level="no_device",
+                 label=LABELS["no_device"], alarm=0, fill=0.0, degraded=False,
+                 stream_url=None, streaming=False, camera=None, plume=False, metrics=[],
+                 worst_metric=None)
+    if not devs:
+        return state
+
+    worst, alarm, fill, any_live = "clear", 0, 0.0, False
+    worst_metric = None
+    confirm_level, confirm_key = "clear", None
+    for dev_id, dev in devs:
+        live = (now - dev.get("last_seen", 0)) < STALE_S
+        any_live = any_live or live
+        if not live:
+            state["degraded"] = True
+        cam = CAMERAS.get(dev_id)
+        if live and cam and cam.url:
+            # The dashboard shows the hub's relay (camera + plume overlay), not the node itself
+            state["stream_url"] = f"/video/{dev_id}.mjpg"
+            state["streaming"] = cam.streaming
+            state["camera"] = dict(device=dev_id, **cam.summary())
+            if cam.faulty:
+                state["degraded"] = True
+            if cam.plume:
+                state["plume"] = True
+
+        for key, val in dev.get("metrics", {}).items():
+            if key not in METRICS:
+                continue
+            m = METRICS[key]
+            card = dict(key=key, label=m["label"], sub=m["sub"], unit=m["unit"],
+                        value=None, level="offline", fill=0.0, device=dev_id)
+            if not live or val is None:
+                card["level"] = "offline"
+                state["degraded"] = True
+            elif val == "warming":
+                card["level"] = "warming"
+            elif isinstance(val, (int, float)):
+                lvl = classify(key, val)
+                card.update(value=round(val, 2), level=lvl, fill=bar_fill(key, val))
+                if SEVERITY.index(lvl) > SEVERITY.index(worst):
+                    worst, worst_metric = lvl, key
+                if key in CONFIRM_METRICS and SEVERITY.index(lvl) > SEVERITY.index(confirm_level):
+                    confirm_level, confirm_key = lvl, key
+                if m["alarms"]:
+                    alarm = max(alarm, ALARM_FROM_LEVEL[lvl])
+                fill = max(fill, card["fill"])
+            card["status_text"] = LABELS[card["level"]]
+            state["metrics"].append(card)
+
+    confirmed = SEVERITY.index(confirm_level) >= SEVERITY.index(CONFIRM_AT)
+    if state["plume"] and confirmed:
+        worst, worst_metric = "danger", "plume"
+        alarm = 2
+        state["confirmed_by"] = confirm_key
+    else:
+        # One signal on its own is never GET OUT
+        if worst == "danger":
+            worst = "attention"
+        alarm = min(alarm, 1)
+        if state["plume"]:
+            if SEVERITY.index(worst) < SEVERITY.index("attention"):
+                worst, worst_metric = "attention", "plume"
+            alarm = 1
+    state["level"] = worst if any_live else "offline"
+    state["label"] = LABELS[state["level"]]
+    state["alarm"] = alarm if any_live else 0
+    state["fill"] = fill
+    state["worst_metric"] = worst_metric
+    return state
+
+
+def overall_state(rooms):
+    ranked = [r for r in rooms if r["level"] in SEVERITY]
+    worst = max(ranked, key=lambda r: SEVERITY.index(r["level"]), default=None)
+    if worst and worst["level"] == "danger":
+        return dict(level="danger", label="GET OUT", headline=f"Evacuate {worst['name']}")
+    if worst and worst["level"] == "attention":
+        if worst["worst_metric"] == "plume":
+            return dict(level="attention", label="Attention", headline=f"Possible gas seen in {worst['name']}")
+        short = METRICS[worst["worst_metric"]]["short"] if worst["worst_metric"] in METRICS else "gas"
+        return dict(level="attention", label="Attention",
+                    headline=f"Rising {short} levels in {worst['name']}")
+    if any(r["degraded"] or r["level"] == "offline" for r in rooms if r["level"] != "no_device"):
+        return dict(level="clear", label="All clear", headline="Some sensors are offline")
+    return dict(level="clear", label="All clear", headline="Have a nice day!")
+
+
+@app.after_request
+def cors(resp):
+    resp.headers["Access-Control-Allow-Origin"] = "*"
+    resp.headers["Access-Control-Allow-Headers"] = "Content-Type"
+    return resp
+
+
+@app.post("/api/ingest")
+def ingest():
+    d = request.get_json(force=True, silent=True) or {}
+    dev_id, room = d.get("device"), d.get("room")
+    if not dev_id or not room:
+        return jsonify(error="device and room are required"), 400
+    now = time.time()
+    with LOCK:
+        dev = DEVICES.setdefault(dev_id, {"ema": {}})
+        metrics = clean_metrics(d.get("metrics") or {})
+        pm = metrics.get("pm25")
+        if isinstance(pm, (int, float)):
+            prev = dev["ema"].get("pm25")
+            metrics["pm25"] = pm if prev is None else prev + PM_SMOOTHING * (pm - prev)
+            dev["ema"]["pm25"] = metrics["pm25"]
+        dev.update(room=room, kind=d.get("kind"), ip=d.get("ip") or request.remote_addr,
+                   stream=d.get("stream"), streaming=d.get("streaming"),
+                   local_level=d.get("local_level"), sensor_ok=d.get("sensor_ok"),
+                   mode=d.get("mode"), bos_usable=d.get("bos_usable"),
+                   metrics=metrics, last_seen=now)
+        if d.get("stream"):
+            cam = CAMERAS.get(dev_id) or CAMERAS.setdefault(dev_id, Camera(dev_id))
+            cam.url = d["stream"]
+        alarm = room_state(room, now)["alarm"]
+    return jsonify(alarm=alarm)
+
+
+@app.get("/api/state")
+def state():
+    now = time.time()
+    with LOCK:
+        rooms = [room_state(rid, now) for rid, _ in ROOMS]
+        known = {rid for rid, _ in ROOMS}
+        rooms += [room_state(r, now) for r in {d.get("room") for d in DEVICES.values()} - known]
+    return jsonify(overall=overall_state(rooms), rooms=rooms, time=now)
+
+
+@app.get("/api/room/<room_id>")
+def room(room_id):
+    with LOCK:
+        return jsonify(room_state(room_id, time.time()))
+
+
+@app.get("/api/devices")
+def devices():
+    now = time.time()
+    with LOCK:
+        return jsonify({k: {**v, "age_s": round(now - v.get("last_seen", 0), 1),
+                            "camera": CAMERAS[k].summary() if k in CAMERAS else None}
+                        for k, v in DEVICES.items()})
+
+
+@app.post("/api/reref/<device_id>")
+def reref(device_id):
+    cam = CAMERAS.get(device_id)
+    if not cam:
+        return jsonify(error="no camera for that device"), 404
+    cam.reref = True
+    return jsonify(ok=True)
+
+
+@app.get("/video/<device_id>.mjpg")
+def video(device_id):
+    cam = CAMERAS.get(device_id)
+    if not cam:
+        return jsonify(error="no camera for that device"), 404
+
+    raw = request.args.get("raw") == "1"   # ?raw=1: plain camera, no detection overlay
+
+    def frames():
+        if raw:
+            cam.raw_viewers += 1
+        else:
+            cam.viewers += 1
+        seq = -1
+        try:
+            while True:
+                cur = cam.raw_seq if raw else cam.jpeg_seq
+                if cur != seq:
+                    seq, jpg = cur, (cam.raw_jpeg if raw else cam.jpeg)
+                    yield (b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n" % len(jpg)
+                           + jpg + b"\r\n")
+                time.sleep(0.05)
+        finally:
+            if raw:
+                cam.raw_viewers -= 1
+            else:
+                cam.viewers -= 1
+
+    return Response(frames(), mimetype="multipart/x-mixed-replace; boundary=frame",
+                    headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/")
+def dashboard():
+    return send_from_directory(DIST, "index.html")
+
+
+if __name__ == "__main__":
+    # HAVEN_PORT lets you test on a Mac, where port 5000 belongs to AirPlay Receiver
+    app.run(host="0.0.0.0", port=int(os.environ.get("HAVEN_PORT", 5000)), threaded=True)
