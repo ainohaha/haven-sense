@@ -319,8 +319,8 @@ class BOSDetector:
             self.last_hit = now
             self.plume_blocks = best
         elif self.alarm and self.plume_blocks is not None:
-            # the plume's area is hidden by something solid: can't tell, so it doesn't count as clear
-            hidden = moving or masked[self.plume_blocks].mean() >= 0.5
+            # something solid is in front of the plume's area: can't tell, so it doesn't count as clear
+            hidden = moving or solid[self.plume_blocks].mean() >= 0.5
             if hidden:
                 self.last_hit = now
         self.hits.append((now, hit))

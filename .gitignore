@@ -4,3 +4,4 @@ node_modules/
 .pytest_cache/
 haven_clips/
 *.mp4
+code/arduino/tests/bos_node_host

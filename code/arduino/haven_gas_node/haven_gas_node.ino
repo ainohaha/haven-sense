@@ -46,6 +46,7 @@
 #include "esp_http_server.h"
 #include "img_converters.h"
 #include "DFRobot_MultiGasSensor.h"
+#include "bos_node.h"          // the node's own plume detector (fallback)
 
 // ---------------- CONFIG: edit these ----------------
 const char* WIFI_SSID = "HavenHub";                          // the Pi's own hotspot (pi/setup.sh)
@@ -99,37 +100,13 @@ const uint32_t TEST_OVERRIDE_MS = 30000;
 const uint32_t BOOT_GRACE_MS    = 20000;  // time to find the hub after boot before detecting locally
 const uint32_t PLUME_HOLD_MS    = 30000;  // hub lost mid-alarm: keep alarming at least this long
 
-// Plume detection (fallback only; the hub's copy lives in backend/bos.py)
-const int   N_REF              = 16;     // frames averaged into the reference
-const int   N_NOISE            = 30;     // frames used to measure per-block noise
-const float K_SIGMA            = 6.0f;   // threshold = noise mean + K_SIGMA * noise std (higher = less sensitive)
-const float MIN_THRESH         = 0.08f;  // floor on threshold (approx. px displacement)
-const bool  WATCH_WHOLE_VIEW   = true;   // run BOS on every block of the picture, plain areas too
-const float MIN_TEXTURE        = 3.0f;   // mean gradient per pixel that counts as "textured" (more sensitive);
-                                         // with WATCH_WHOLE_VIEW false, blocks below this are ignored
-const int   MIN_CLUSTER_BLOCKS = 4;      // touching active blocks needed for a frame to count as a hit
-const float GLOBAL_FRAC        = 0.6f;   // above this fraction active = global change, not plume
-const uint32_t CONFIRM_MS       = 2000;   // a plume must keep showing this long (fast movement is over sooner)
-const int   CONFIRM_GAP_FRAMES = 2;      // missed frames tolerated inside that time (plumes flicker)
-const int   CLEAR_FRAMES       = 15;     // consecutive clear frames to drop the alarm
-const uint32_t DISTURB_MS       = 10000;  // global change this long = camera moved / lighting: re-learn
-// Moving people and objects. Gas bends the background by about a pixel at most and keeps its
-// brightness; something solid passing in front shifts it far more or changes its brightness.
-const float MAX_SHIFT_PX       = 2.5f;   // block displacement above this = solid object, not gas
-const float MAX_BRIGHT_CHANGE  = 18.0f;  // block brightness change (0-255, after global match) above this = solid object
-const int   MOTION_BLOCKS      = 2;      // this many occluded blocks = something is moving in view
-const uint32_t MOTION_COOLDOWN_MS = 3000;   // keep ignoring plumes this long after movement stops
-const uint32_t STATIC_OCCLUSION_MS = 15000; // object that arrived and stays put this long joins the scene
-const uint32_t REREF_INTERVAL_MS = 10UL * 60UL * 1000UL;  // refresh reference when quiet this long
-// A plume shimmers, so its blocks change from frame to frame. Something that moved and then
-// stayed put (camera bumped, object set down) gives the same high score every frame.
-const float FROZEN_FLUX        = 0.4f;   // mean frame-to-frame change of active blocks (in thresholds)
-const uint32_t FROZEN_MS       = 30000;  // a "plume" that has not moved this long = scene change: re-learn
+// Plume detection while the hub is away: settings and code in bos_node.h (the hub's richer
+// version is backend/bos.py). Camera settings:
 const bool  LOCK_EXPOSURE      = true;
 const bool  CAM_UPSIDE_DOWN    = true;   // camera is mounted upside down: rotate the image 180 degrees   // set false if the image goes too dark/bright after startup
 
 // Stream to the hub
-const uint32_t VIEW_INTERVAL_MS = 100;   // max ~10 frames/s
+const uint32_t VIEW_INTERVAL_MS = 66;    // max ~15 frames/s (check the node keeps up: [hub] line shows fps)
 const int      JPEG_QUALITY     = 92;    // high: JPEG blocking noise eats into BOS sensitivity
 
 // Sound
@@ -169,21 +146,6 @@ volatile uint32_t lastHubOk = 0;
 volatile int streamClients = 0;
 uint32_t lastWifiTry = 0;
 
-// ---- BOS (240x240 grayscale, 16 px blocks) ----
-const int W = 240, H = 240, BS = 16;   // square frame (FRAMESIZE_240X240)
-const int BX = W / BS, BY = H / BS, NB = BX * BY;
-uint16_t* refSum = nullptr;           // sum of N_REF frames, in PSRAM
-float refMean = 0;
-bool  refValid = false;
-float blockG[NB], blockThr[NB], blockScore[NB];
-float blockBright[NB];   // block brightness minus the reference's (after global brightness match)
-bool  blockOccl[NB];     // something solid in front of the background here
-bool  blockUsable[NB], blockActive[NB];
-bool  blockTextured[NB];   // enough detail to measure shifts in pixels
-volatile int usableCount = 0;
-volatile int statActive = 0, statCluster = 0;
-volatile float statMax = 0;
-volatile bool statMoving = false;
 volatile bool rerefRequested = false;
 
 // Frame handed to the stream server (raw camera frame, untouched: the hub needs it clean)
@@ -302,8 +264,9 @@ bool initCamera() {
     return false;
   }
   refSum  = (uint16_t*)ps_malloc(W * H * sizeof(uint16_t));
+  prevImg = (uint8_t*)ps_malloc(W * H);
   viewBuf = (uint8_t*)ps_malloc(W * H);
-  if (!refSum || !viewBuf) {
+  if (!refSum || !prevImg || !viewBuf) {
     Serial.println("[CAM] could not allocate frame buffers. Camera and plume detection OFF.");
     return false;
   }
@@ -360,141 +323,6 @@ camera_fb_t* grabFrame() {
   return fb;
 }
 
-// =============================== BOS ================================
-// Score per block: sum|frame - ref| / sum|gradient(ref)|  ~ apparent displacement in px
-void computeScores(const uint8_t* img) {
-  uint32_t sum = 0;
-  for (int i = 0; i < W * H; i++) sum += img[i];
-  float frameMean = sum / (float)(W * H);
-  float scale = (frameMean > 1.0f) ? (refMean / frameMean) : 1.0f;  // brightness match
-  const float invN = 1.0f / N_REF;
-
-  for (int by = 0; by < BY; by++) {
-    for (int bx = 0; bx < BX; bx++) {
-      int b = by * BX + bx;
-      if (!blockUsable[b]) { blockScore[b] = 0; blockBright[b] = 0; continue; }
-      float d = 0, sd = 0;
-      for (int y = by * BS; y < (by + 1) * BS; y++) {
-        int row = y * W;
-        for (int x = bx * BS; x < (bx + 1) * BS; x++) {
-          float diff = img[row + x] * scale - refSum[row + x] * invN;
-          d += fabsf(diff);
-          sd += diff;
-        }
-      }
-      blockScore[b] = d / blockG[b];
-      blockBright[b] = sd / (BS * BS);
-    }
-  }
-}
-
-// Size of the largest group of edge-touching active blocks
-int largestCluster() {
-  static uint8_t seen[NB];
-  static int16_t stackBuf[NB];
-  memset(seen, 0, sizeof(seen));
-  const int dx[4] = {1, -1, 0, 0}, dy[4] = {0, 0, 1, -1};
-  int best = 0;
-  for (int b = 0; b < NB; b++) {
-    if (!blockActive[b] || seen[b]) continue;
-    int sp = 0, size = 0;
-    stackBuf[sp++] = b;
-    seen[b] = 1;
-    while (sp) {
-      int c = stackBuf[--sp];
-      size++;
-      int cx = c % BX, cy = c / BX;
-      for (int k = 0; k < 4; k++) {
-        int nx = cx + dx[k], ny = cy + dy[k];
-        if (nx < 0 || ny < 0 || nx >= BX || ny >= BY) continue;
-        int n = ny * BX + nx;
-        if (blockActive[n] && !seen[n]) { seen[n] = 1; stackBuf[sp++] = n; }
-      }
-    }
-    if (size > best) best = size;
-  }
-  return best;
-}
-
-bool captureReference() {
-  Serial.println("[BOS] capturing reference: keep the scene still and clear of plumes...");
-  refValid = false;
-  for (int i = 0; i < 3; i++) {                 // flush stale frames
-    camera_fb_t* fb = esp_camera_fb_get();
-    if (fb) esp_camera_fb_return(fb);
-  }
-
-  // 1. Average reference
-  memset(refSum, 0, W * H * sizeof(uint16_t));
-  int got = 0, attempts = 0;
-  while (got < N_REF) {
-    if (++attempts > N_REF * 5) return false;
-    camera_fb_t* fb = grabFrame();
-    if (!fb) continue;
-    for (int i = 0; i < W * H; i++) refSum[i] += fb->buf[i];
-    esp_camera_fb_return(fb);
-    got++;
-  }
-  uint64_t total = 0;
-  for (int i = 0; i < W * H; i++) total += refSum[i];
-  refMean = total / (float)(W * H * N_REF);
-
-  // 2. Texture per block
-  const float invN = 1.0f / N_REF;
-  int usable = 0, textured = 0;
-  for (int by = 0; by < BY; by++) {
-    for (int bx = 0; bx < BX; bx++) {
-      int b = by * BX + bx;
-      float g = 0;
-      for (int y = by * BS; y < (by + 1) * BS; y++) {
-        int yu = max(y - 1, 0), yd = min(y + 1, H - 1);
-        for (int x = bx * BS; x < (bx + 1) * BS; x++) {
-          int xl = max(x - 1, 0), xr = min(x + 1, W - 1);
-          float gx = fabsf((float)refSum[y * W + xr] - refSum[y * W + xl]) * invN * 0.5f;
-          float gy = fabsf((float)refSum[yd * W + x] - refSum[yu * W + x]) * invN * 0.5f;
-          g += gx + gy;
-        }
-      }
-      blockTextured[b] = (g / (BS * BS)) >= MIN_TEXTURE;
-      blockUsable[b] = WATCH_WHOLE_VIEW || blockTextured[b];
-      blockG[b] = max(g, 1.0f * BS * BS);   // floor: plain blocks would divide by ~0
-      if (blockUsable[b]) usable++;
-      if (blockTextured[b]) textured++;
-    }
-  }
-  usableCount = usable;
-
-  // 3. Per-block noise floor
-  static float nMean[NB], nSq[NB];
-  for (int b = 0; b < NB; b++) { nMean[b] = 0; nSq[b] = 0; }
-  got = 0; attempts = 0;
-  while (got < N_NOISE) {
-    if (++attempts > N_NOISE * 5) return false;
-    camera_fb_t* fb = grabFrame();
-    if (!fb) continue;
-    computeScores(fb->buf);
-    esp_camera_fb_return(fb);
-    for (int b = 0; b < NB; b++) {
-      nMean[b] += blockScore[b];
-      nSq[b]   += blockScore[b] * blockScore[b];
-    }
-    got++;
-  }
-  for (int b = 0; b < NB; b++) {
-    float m = nMean[b] / N_NOISE;
-    float var = nSq[b] / N_NOISE - m * m;
-    float sd = sqrtf(var > 0 ? var : 0);
-    blockThr[b] = max(m + K_SIGMA * sd, MIN_THRESH);
-  }
-
-  Serial.printf("[BOS] reference ready. Watching %d / %d blocks (%d textured)\n", usable, NB, textured);
-  if (textured < 30) {
-    Serial.println("[BOS] WARNING: scene has little texture. BOS needs visible detail behind the plume area.");
-  }
-  refValid = true;
-  return true;
-}
-
 // ============================ HTTP SERVER ===========================
 #define PART_BOUNDARY "havenframeboundary"
 static const char* STREAM_TYPE = "multipart/x-mixed-replace;boundary=" PART_BOUNDARY;
@@ -541,8 +369,8 @@ static esp_err_t statusHandler(httpd_req_t* req) {
            isnan(coPpm) ? -1.0f : coPpm, coOk ? "true" : "false", (double)coDose,
            coSustained ? "true" : "false", isnan(ch4Mv) ? -1.0f : ch4Mv, isnan(ch4Ratio) ? -1.0f : ch4Ratio,
            ch4Ready ? "true" : "false", hubLevel, gasLevel, currentLevel(), streamClients,
-           cameraOk ? "true" : "false", localMode ? "fallback" : "hub", usableCount, statActive,
-           statCluster, (double)statMax, plumeLocal ? "true" : "false");
+           cameraOk ? "true" : "false", localMode ? "fallback" : "hub", usableCount, bosStat.active,
+           bosStat.cluster, (double)bosStat.maxRatio, plumeLocal ? "true" : "false");
   httpd_resp_set_type(req, "application/json");
   httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
   return httpd_resp_sendstr(req, buf);
@@ -858,11 +686,10 @@ void setup() {
 void loop() {
   if (!cameraOk) { delay(100); return; }
 
-  static int hitStreak = 0, clearStreak = 0, disturbStreak = 0;   // hitStreak = missed frames in a row
-  static uint32_t hitSince = 0, disturbSince = 0, occlSince = 0, motionUntil = 0;
-  static bool prevOccl[NB];
-  static bool havePrevOccl = false;
-  static uint32_t lastHitMs = 0, lastRefMs = 0, lastViewMs = 0, lastPrintMs = 0, holdUntil = 0;
+  static uint32_t lastViewMs = 0, lastPrintMs = 0, holdUntil = 0, lastRefTry = 0;
+  static uint32_t fpsT0 = 0;
+  static int fpsFrames = 0;
+  static float fps = 0;
   uint32_t now = millis();
 
   // ---- Who detects plumes: hub or this node ----
@@ -875,106 +702,34 @@ void loop() {
     bool wasDanger = (hubLevel == 2);
     holdUntil = wasDanger ? now + PLUME_HOLD_MS : 0;
     plumeLocal = wasDanger;
-    hitStreak = clearStreak = disturbStreak = 0;
-    hitSince = disturbSince = occlSince = 0; havePrevOccl = false;
+    bosAlarm = false;
     captureReference();
-    lastRefMs = lastHitMs = millis();
+    lastRefTry = millis();
   } else if (!wantLocal && localMode) {
     Serial.println("[BOS] hub back: the hub detects plumes again");
     localMode = false;
     refValid = false;
+    bosAlarm = false;
     plumeLocal = false;
   }
 
-  if (localMode && (rerefRequested || (!refValid && millis() - lastRefMs > 5000))) {
-    rerefRequested = false;
+  if (localMode && (rerefRequested || (!refValid && millis() - lastRefTry > 5000))) {
     captureReference();
-    lastRefMs = millis();
-    hitStreak = clearStreak = disturbStreak = 0;
-    hitSince = disturbSince = occlSince = 0; havePrevOccl = false;
+    lastRefTry = millis();
   }
   rerefRequested = false;
 
   camera_fb_t* fb = grabFrame();
   if (!fb) return;
   now = millis();
+  fpsFrames++;
+  if (now - fpsT0 >= 2000) { fps = fpsFrames * 1000.0f / (now - fpsT0); fpsFrames = 0; fpsT0 = now; }
 
-  static float prevScore[NB];
-  static bool havePrev = false;
-  static uint32_t frozenSince = 0;
-  int active = 0, cluster = 0;
-  float maxRatio = 0;
-  bool disturbed = false;
+  int action = BOS_OK;
   if (localMode && refValid) {
-    computeScores(fb->buf);
-
-    // Something solid moving in view? (see MAX_SHIFT_PX / MAX_BRIGHT_CHANGE)
-    static float tmp[NB];
-    int nu = 0;
-    for (int b = 0; b < NB; b++) if (blockUsable[b]) tmp[nu++] = blockBright[b];
-    float med = 0;
-    if (nu) { std::nth_element(tmp, tmp + nu / 2, tmp + nu); med = tmp[nu / 2]; }
-    int nOcc = 0, nSame = 0, nPrev = 0;
-    for (int b = 0; b < NB; b++) {
-      blockOccl[b] = blockUsable[b] &&
-                     ((blockTextured[b] && blockScore[b] > MAX_SHIFT_PX) ||   // shift is only measurable on texture
-                      fabsf(blockBright[b] - med) > MAX_BRIGHT_CHANGE);
-      if (blockOccl[b]) nOcc++;
-      if (havePrevOccl && prevOccl[b]) { nPrev++; if (blockOccl[b]) nSame++; }
-    }
-    if (nOcc >= MOTION_BLOCKS) motionUntil = now + MOTION_COOLDOWN_MS;
-    bool moving = motionUntil != 0 && (int32_t)(motionUntil - now) > 0;
-    // an object that arrived and then stayed put becomes part of the scene
-    if (nOcc >= MOTION_BLOCKS && havePrevOccl && nSame >= 0.8f * max(nOcc, nPrev)) {
-      if (!occlSince) occlSince = now ? now : 1;
-    } else occlSince = 0;
-    memcpy(prevOccl, blockOccl, sizeof(prevOccl));
-    havePrevOccl = true;
-    statMoving = moving;
-
-    for (int b = 0; b < NB; b++) {
-      blockActive[b] = false;
-      if (!blockUsable[b] || blockOccl[b]) continue;
-      float r = blockScore[b] / blockThr[b];
-      if (r > 1.0f) { active++; blockActive[b] = true; }
-      if (r > maxRatio) maxRatio = r;
-    }
-    cluster = largestCluster();
-    float frac = usableCount ? (active + nOcc) / (float)usableCount : 0;
-    disturbed = frac > GLOBAL_FRAC;
-    bool hit = !disturbed && !moving && cluster >= MIN_CLUSTER_BLOCKS;
-
-    // Is the change still moving? (see FROZEN_FLUX)
-    float flux = 0;
-    int nFlux = 0;
-    if (hit && havePrev) {
-      for (int b = 0; b < NB; b++)
-        if (blockActive[b]) { flux += fabsf(blockScore[b] - prevScore[b]) / blockThr[b]; nFlux++; }
-    }
-    memcpy(prevScore, blockScore, sizeof(prevScore));
-    havePrev = true;
-    if (nFlux && flux / nFlux < FROZEN_FLUX) { if (!frozenSince) frozenSince = now ? now : 1; }
-    else frozenSince = 0;
-
-    if (hit) {
-      if (!hitSince) hitSince = now ? now : 1;
-      hitStreak = 0; clearStreak = 0; lastHitMs = now;
-    } else {
-      clearStreak++;
-      if (++hitStreak > CONFIRM_GAP_FRAMES) hitSince = 0;
-    }
-    if (disturbed) { if (!disturbSince) disturbSince = now ? now : 1; }
-    else disturbSince = 0;
-
-    if (!plumeLocal && hitSince && now - hitSince >= CONFIRM_MS) {
-      plumeLocal = true;
-      Serial.printf(">>> PLUME DETECTED on the node (cluster %d blocks, %d active)\n", cluster, active);
-    }
+    action = bosProcess(fb->buf, now);
     bool held = holdUntil != 0 && (int32_t)(now - holdUntil) < 0;
-    if (plumeLocal && clearStreak >= CLEAR_FRAMES && !held && !moving) {
-      plumeLocal = false;
-      Serial.println("<<< plume clear");
-    }
+    plumeLocal = bosAlarm || held;
   }
 
   // Hand the untouched frame to the stream (the hub runs BOS on it)
@@ -986,52 +741,23 @@ void loop() {
     lastViewMs = now;
   }
   esp_camera_fb_return(fb);
-  statActive = active;
-  statCluster = cluster;
-  statMax = maxRatio;
 
-  // Re-reference on a change that never moves, on sustained global change, or
-  // periodically when quiet (fallback only)
-  bool heldNow = holdUntil != 0 && (int32_t)(now - holdUntil) < 0;
-  if (localMode && frozenSince && now - frozenSince > FROZEN_MS && !heldNow) {
-    Serial.println("[BOS] change has not moved for 30 s, so it is not gas (camera or object moved). Re-learning the scene.");
-    if (plumeLocal) Serial.println("<<< plume clear (scene change)");
-    plumeLocal = false;
-    captureReference();
-    lastRefMs = millis();
-    hitStreak = clearStreak = disturbStreak = 0;
-    hitSince = disturbSince = occlSince = 0; havePrevOccl = false;
-    frozenSince = 0;
-    havePrev = false;
-  } else if (localMode && occlSince && now - occlSince > STATIC_OCCLUSION_MS) {
-    Serial.println("[BOS] something was put in view and stayed. Re-learning the scene.");
+  if (localMode && action == BOS_RELEARN) {
     captureReference();   // keeps any alarm already raised
-    lastRefMs = millis();
-    hitStreak = clearStreak = disturbStreak = 0;
-    hitSince = disturbSince = occlSince = 0; havePrevOccl = false;
-    havePrev = false;
-  } else if (localMode && !plumeLocal && disturbSince && now - disturbSince > DISTURB_MS) {
-    Serial.println("[BOS] scene changed (camera moved or lighting). Re-capturing reference.");
-    captureReference();
-    lastRefMs = millis();
-    hitStreak = clearStreak = disturbStreak = 0;
-    hitSince = disturbSince = occlSince = 0; havePrevOccl = false;
-  } else if (localMode && !plumeLocal && now - lastHitMs > REREF_INTERVAL_MS && now - lastRefMs > REREF_INTERVAL_MS) {
-    captureReference();
-    lastRefMs = millis();
+    lastRefTry = millis();
   }
 
   if (now - lastPrintMs > (localMode ? 500UL : 5000UL)) {
     lastPrintMs = now;
     if (localMode) {
-      Serial.printf("[fallback] usable %d  active %d  cluster %d  maxRatio %.2f  %s%s%s\n",
-                    (int)usableCount, active, cluster, maxRatio,
-                    plumeLocal ? "PLUME" : "ok", disturbed ? "  (global change)" : "",
-                    statMoving ? "  (movement in view, not gas)" : "");
+      Serial.printf("[fallback] %.1f fps  watching %d  active %d  cluster %d (shimmer %.2f)  solid %d  masked %d  %s%s%s\n",
+                    fps, usableCount, bosStat.active, bosStat.cluster, bosStat.flicker, bosStat.solid,
+                    bosStat.masked, plumeLocal ? "PLUME" : "ok", bosStat.disturbed ? "  (global change)" : "",
+                    bosStat.moving ? "  (someone in front of the camera)" : "");
     } else {
-      Serial.printf("[hub] wifi %s  hub %s  stream clients %d  level %d\n",
+      Serial.printf("[hub] wifi %s  hub %s  stream clients %d  camera %.1f fps  level %d\n",
                     WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString().c_str() : "down",
-                    hubAlive() ? "ok" : "searching", (int)streamClients, currentLevel());
+                    hubAlive() ? "ok" : "searching", (int)streamClients, fps, currentLevel());
     }
   }
 }
