@@ -9,8 +9,10 @@ Start with **[START_HERE_Haven_project_summary.md](START_HERE_Haven_project_summ
 
 | Folder | Contents |
 |---|---|
-| `code/arduino/` | `haven_gas_node.ino`, `haven_aqi_unit.ino` |
-| `code/hub/backend/` | Flask hub (`haven_hub.py`), BOS detector (`bos.py`), board simulator |
-| `code/hub/src/` | React dashboard source |
+| `code/arduino/haven_gas_node/` | Gas node sketch: `haven_gas_node.ino`, fallback detector `bos_node.h`, canary sounds `canary_audio.h` |
+| `code/arduino/` | `haven_aqi_unit.ino`, `make_canary_audio.py` (+ `audio_src/`), `tests/` (node detector on a laptop) |
+| `code/hub/backend/` | Flask hub (`haven_hub.py`), BOS detector (`bos.py`), cloud link (`cloud.py`), simulator and BOS test tools |
+| `code/hub/src/`, `code/hub/public/` | React dashboard and phone app ([code/hub/README.md](code/hub/README.md)) |
 | `code/hub/pi/` | Pi install and kiosk scripts |
+| `code/cloud/` | Supabase schema, phone-alert function, setup ([code/cloud/README.md](code/cloud/README.md)) |
 | `Haven_transcript.md` | Development chat log |

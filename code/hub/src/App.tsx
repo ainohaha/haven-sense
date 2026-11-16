@@ -1,10 +1,12 @@
 import { useEffect, useState } from "react";
+import { CLOUD, enablePush, installAppLinks, pushState, sendLoginLink, signOut, useSession, type PushState } from "./cloud";
 import {
   CARDS,
   ago,
   clock,
   dayLabel,
   duration,
+  minSec,
   useHubConnection,
   type HubDevice,
   type HubEvent,
@@ -129,6 +131,80 @@ function RoomCard({ room, onClick }: { room: HubRoom; onClick?: () => void }) {
   );
 }
 
+// Dismiss: the alarm sound stops for 5 minutes (screens and lights keep showing the danger).
+// It sounds again after that, or straight away if the level gets worse.
+function HushControl({
+  rooms,
+  hush,
+  unhush,
+}: {
+  rooms: HubRoom[];
+  hush: (roomId: string) => Promise<string | null>;
+  unhush: (roomId: string) => Promise<string | null>;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const alerting = rooms.filter((r) => r.level === "attention" || r.level === "danger");
+  if (!alerting.length) return null;
+  const loud = alerting.filter((r) => r.hushS <= 0);
+  const left = Math.max(0, ...alerting.map((r) => r.hushS));
+  const run = async (fn: (id: string) => Promise<string | null>, list: HubRoom[]) => {
+    setBusy(true);
+    const errs = (await Promise.all(list.map((r) => fn(r.id)))).filter(Boolean);
+    setError(errs[0] ?? null);
+    setBusy(false);
+  };
+  return (
+    <div className="hush">
+      {loud.length ? (
+        <button type="button" className="hush-button" disabled={busy} onClick={() => run(hush, loud)}>
+          {busy ? "Sending…" : "Hush alarm for 5 min"}
+        </button>
+      ) : (
+        <>
+          <span className="hush-note">Alarm hushed · {minSec(left)} left</span>
+          <button type="button" className="text-button" disabled={busy} onClick={() => run(unhush, alerting)}>
+            Sound again
+          </button>
+        </>
+      )}
+      {error && <span className="hush-error">{error}</span>}
+    </div>
+  );
+}
+
+function Login() {
+  const [email, setEmail] = useState("");
+  const [sent, setSent] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  return (
+    <main className="login-page">
+      <header className="page-heading">
+        <span>HAVEN</span>
+        <h1>Sign in</h1>
+      </header>
+      {sent ? (
+        <p className="empty-note">Check your email for a sign-in link, then open it on this phone.</p>
+      ) : (
+        <form
+          className="login-form"
+          onSubmit={async (e) => {
+            e.preventDefault();
+            const err = await sendLoginLink(email.trim());
+            setError(err);
+            setSent(!err);
+          }}
+        >
+          <label htmlFor="email">Email</label>
+          <input id="email" type="email" required autoComplete="email" value={email} onChange={(e) => setEmail(e.target.value)} />
+          <button type="submit" className="hush-button">Send sign-in link</button>
+          {error && <span className="hush-error">{error}</span>}
+        </form>
+      )}
+    </main>
+  );
+}
+
 function Home({
   state,
   headline,
@@ -136,6 +212,8 @@ function Home({
   connected,
   onDial,
   openRoom,
+  hush,
+  unhush,
 }: {
   state: Safety;
   headline: string;
@@ -143,6 +221,8 @@ function Home({
   connected: boolean;
   onDial: () => void;
   openRoom: (id: string) => void;
+  hush: (roomId: string) => Promise<string | null>;
+  unhush: (roomId: string) => Promise<string | null>;
 }) {
   const now = useNow(60000);
   const dial = DIAL[state];
@@ -164,6 +244,7 @@ function Home({
         <img className="dial-inner" src={`${A}/1ae78.svg`} alt="" />
         <strong style={{ color: dial.color }}>{connected ? dial.text : "…"}</strong>
       </button>
+      {connected && !DEMO && <HushControl rooms={rooms} hush={hush} unhush={unhush} />}
 
       <section className="rooms" aria-label="Rooms">
         {rooms.slice(0, 4).map((room) => (
@@ -204,7 +285,32 @@ function loadPlain() {
   }
 }
 
-function CameraFeed({ url, room, plume, confirmed }: { url: string | null; room: string; plume: boolean; confirmed: boolean }) {
+function CameraFeed({
+  url,
+  room,
+  plume,
+  confirmed,
+  privacy,
+  device,
+  note,
+  setPrivacy,
+}: {
+  url: string | null;
+  room: string;
+  plume: boolean;
+  confirmed: boolean;
+  privacy: boolean;
+  device: string | null;
+  note: string | null;
+  setPrivacy: (deviceId: string, on: boolean) => Promise<string | null>;
+}) {
+  const [privacyBusy, setPrivacyBusy] = useState(false);
+  const togglePrivacy = async () => {
+    if (!device) return;
+    setPrivacyBusy(true);
+    await setPrivacy(device, !privacy);
+    setPrivacyBusy(false);
+  };
   const [state, setState] = useState<"loading" | "live" | "error">("loading");
   const [plain, setPlain] = useState(loadPlain);
   const [full, setFull] = useState(false);
@@ -233,13 +339,29 @@ function CameraFeed({ url, room, plume, confirmed }: { url: string | null; room:
         <img src={`${A}/27bd4.png`} alt={`A view of the ${room}`} />
       </div>
     );
+  if (note === "home")
+    return (
+      <div className="feed-image feed-image--live">
+        <span className="feed-note">
+          {privacy ? "Privacy mode is on. Gas detection is still running." : "The live camera is only shown at home, on the hub screen or the home Wi-Fi."}
+        </span>
+        {plume && <span className="plume-badge">{confirmed ? "Gas plume detected" : "Possible gas, sensors normal"}</span>}
+        {device && (
+          <div className="feed-controls">
+            <button type="button" className="feed-control" disabled={privacyBusy} onClick={togglePrivacy}>
+              {privacy ? "Turn privacy off" : "Privacy mode"}
+            </button>
+          </div>
+        )}
+      </div>
+    );
   return (
     <div className={`feed-image feed-image--live${full ? " feed-image--full" : ""}`}>
       {!src && <span className="feed-note">No camera in this room</span>}
       {src && state !== "error" && (
         <img key={src} src={src} alt={`${room} camera${plain ? "" : ", with gas detection overlay"}`} onLoad={() => setState("live")} onError={() => setState("error")} />
       )}
-      {src && state === "live" && <span className="live-badge live-badge--on">LIVE</span>}
+      {src && state === "live" && <span className="live-badge live-badge--on">{privacy ? "PRIVATE" : "LIVE"}</span>}
       {plume && <span className="plume-badge">{confirmed ? "Gas plume detected" : "Possible gas, sensors normal"}</span>}
       {src && state === "loading" && <span className="feed-note">Connecting to the camera…</span>}
       {src && state === "error" && (
@@ -249,9 +371,16 @@ function CameraFeed({ url, room, plume, confirmed }: { url: string | null; room:
       )}
       {src && (
         <div className="feed-controls">
-          <button type="button" className="feed-control" onClick={togglePlain}>
-            {plain ? "Show detection" : "Plain camera"}
-          </button>
+          {!privacy && (
+            <button type="button" className="feed-control" onClick={togglePlain}>
+              {plain ? "Show detection" : "Plain camera"}
+            </button>
+          )}
+          {device && (
+            <button type="button" className="feed-control" disabled={privacyBusy} onClick={togglePrivacy}>
+              {privacy ? "Show camera" : "Privacy mode"}
+            </button>
+          )}
           <button type="button" className="feed-control" onClick={() => setFull(!full)}>
             {full ? "✕ Exit full screen" : "Full screen"}
           </button>
@@ -261,11 +390,24 @@ function CameraFeed({ url, room, plume, confirmed }: { url: string | null; room:
   );
 }
 
-function RoomDetail({ room, goBack }: { room: HubRoom | undefined; goBack: () => void }) {
+function RoomDetail({
+  room,
+  goBack,
+  hush,
+  unhush,
+  setPrivacy,
+}: {
+  room: HubRoom | undefined;
+  goBack: () => void;
+  hush: (roomId: string) => Promise<string | null>;
+  unhush: (roomId: string) => Promise<string | null>;
+  setPrivacy: (deviceId: string, on: boolean) => Promise<string | null>;
+}) {
   const facts = room
     ? [
         ...room.devices.map((d) => `${KIND_NAMES[d.kind] ?? d.id}${d.online ? "" : " offline"}`),
         room.camera && !room.camera.streaming ? "camera offline" : null,
+        room.privacy ? "privacy mode" : null,
         room.camera?.streaming && room.camera.phase !== "run" ? "learning the scene" : null,
         room.temp != null ? `${room.temp.toFixed(1)} °C` : null,
         room.humidity != null ? `${Math.round(room.humidity)}% humidity` : null,
@@ -284,8 +426,19 @@ function RoomDetail({ room, goBack }: { room: HubRoom | undefined; goBack: () =>
           <h1>{room?.name ?? "Unknown room"}</h1>
         </header>
         <p className="feed-label">Live feed{facts.length ? ` · ${facts.join(" · ")}` : ""}</p>
+        {room && !DEMO && <HushControl rooms={[room]} hush={hush} unhush={unhush} />}
         {room ? (
-          <CameraFeed key={room.id} url={room.streamUrl} room={room.name} plume={room.plume} confirmed={room.level === "danger"} />
+          <CameraFeed
+            key={room.id}
+            url={room.streamUrl}
+            room={room.name}
+            plume={room.plume}
+            confirmed={room.level === "danger"}
+            privacy={room.privacy}
+            device={room.cameraDevice}
+            note={room.cameraNote}
+            setPrivacy={setPrivacy}
+          />
         ) : (
           <div className={`feed-image ${DEMO ? "" : "feed-image--live"}`} />
         )}
@@ -363,6 +516,49 @@ function deviceChips(d: HubDevice): [string, boolean][] {
   return [["SEN6x", d.sensorOk === true]];
 }
 
+const PUSH_TEXT: Record<PushState, string> = {
+  on: "Alerts are on for this phone.",
+  off: "Get an alert on this phone when a room needs attention or you need to get out.",
+  blocked: "Notifications are blocked for this app. Allow them in the phone's settings.",
+  "needs-install": "On iPhone, add Haven to the Home Screen (Share, Add to Home Screen) and open it from there to get alerts.",
+  unsupported: "This browser can't show alerts.",
+};
+
+function PhoneSettings({ home }: { home: string | null }) {
+  const [push, setPush] = useState<PushState>("off");
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    pushState().then(setPush).catch(() => setPush("unsupported"));
+  }, []);
+  return (
+    <article className="list-card device-card">
+      <div>
+        <span className="list-meta">This phone</span>
+        <strong>Alerts</strong>
+        <span className="list-detail">{error ?? PUSH_TEXT[push]}</span>
+      </div>
+      <span className="button-row">
+        {push === "off" && (
+          <button
+            type="button"
+            className="text-button"
+            onClick={async () => {
+              const err = await enablePush(home);
+              setError(err);
+              setPush(await pushState());
+            }}
+          >
+            Turn on alerts
+          </button>
+        )}
+        <button type="button" className="text-button" onClick={() => signOut()}>
+          Sign out
+        </button>
+      </span>
+    </article>
+  );
+}
+
 const LOCAL = ["clear", "attention", "danger"];
 
 function Devices({
@@ -371,11 +567,13 @@ function Devices({
   connected,
   testAlarm,
   reref,
+  home,
 }: {
+  home: string | null;
   devices: HubDevice[];
   rooms: HubRoom[];
   connected: boolean;
-  testAlarm: (d: HubDevice, level: 0 | 1 | 2) => void;
+  testAlarm: ((d: HubDevice, level: 0 | 1 | 2) => void) | null;
   reref: (id: string) => void;
 }) {
   const roomName = (id: string) => rooms.find((r) => r.id === id)?.name ?? `${id} (unknown room id)`;
@@ -386,6 +584,7 @@ function Devices({
         <h1>Sensors</h1>
       </header>
       <div className="list">
+        {CLOUD && <PhoneSettings home={home} />}
         {devices.length === 0 && (
           <p className="empty-note">
             {connected
@@ -418,12 +617,16 @@ function Devices({
             </div>
             {d.kind === "gas" && (
               <span className="button-row">
-                <button type="button" className="text-button" onClick={() => testAlarm(d, 2)} disabled={!d.online}>
-                  Test alarm
-                </button>
-                <button type="button" className="text-button" onClick={() => testAlarm(d, 0)} disabled={!d.online}>
-                  Stop test
-                </button>
+                {testAlarm && (
+                  <>
+                    <button type="button" className="text-button" onClick={() => testAlarm(d, 2)} disabled={!d.online}>
+                      Test alarm
+                    </button>
+                    <button type="button" className="text-button" onClick={() => testAlarm(d, 0)} disabled={!d.online}>
+                      Stop test
+                    </button>
+                  </>
+                )}
                 <button type="button" className="text-button" onClick={() => reref(d.id)} disabled={!d.camera?.streaming}>
                   Re-learn scene
                 </button>
@@ -466,7 +669,7 @@ function demoRooms(s: Safety): HubRoom[] {
     return {
       id, name, level: here ? level : "clear", label: { clear: "Clear", attention: "Needs attention", danger: "Danger" }[here ? s : "clear"],
       fill: 0, worst: here && s !== "clear" ? "co" : null, streamUrl: null, plume: false, camera: null, metrics: here ? metrics : [], devices: [],
-      temp: here ? 21.5 : null, humidity: here ? 42 : null,
+      temp: here ? 21.5 : null, humidity: here ? 42 : null, hushS: 0, privacy: false, cameraDevice: null, cameraNote: null,
     };
   });
 }
@@ -480,6 +683,7 @@ const DEMO_HEADLINE: Record<Safety, string> = {
 // ---------------------------------------------------------------- app
 
 export default function App() {
+  const { session, ready } = useSession();
   const hub = useHubConnection(!DEMO);
   const [page, setPage] = useState<Page>({ name: "home" });
   const [demoState, setDemoState] = useState<Safety>("clear");
@@ -498,6 +702,20 @@ export default function App() {
     if (state === "danger") setPage({ name: "home" });
   }, [state]);
 
+  useEffect(() => {
+    installAppLinks();
+    // a tapped alert opens /?room=<id>
+    const room = new URLSearchParams(window.location.search).get("room");
+    if (room) setPage({ name: "room", room });
+  }, []);
+
+  if (CLOUD && !DEMO && ready && !session)
+    return (
+      <div className="app-shell">
+        <Login />
+      </div>
+    );
+
   return (
     <div className="app-shell">
       <Sidebar page={page} go={setPage} />
@@ -509,12 +727,31 @@ export default function App() {
           connected={connected}
           onDial={onDial}
           openRoom={(room) => setPage({ name: "room", room })}
+          hush={hub.hush}
+          unhush={hub.unhush}
         />
       )}
-      {page.name === "room" && <RoomDetail room={rooms.find((r) => r.id === page.room)} goBack={() => setPage({ name: "home" })} />}
+      {page.name === "room" && (
+        <RoomDetail
+          room={rooms.find((r) => r.id === page.room)}
+          goBack={() => setPage({ name: "home" })}
+          hush={hub.hush}
+          unhush={hub.unhush}
+          setPrivacy={hub.setPrivacy}
+        />
+      )}
       {page.name === "history" && <History events={DEMO ? [] : hub.events} connected={connected} />}
-      {page.name === "devices" && <Devices devices={hub.devices} rooms={rooms} connected={connected} testAlarm={hub.testAlarm} reref={hub.reref} />}
-      {!connected && <div className="hub-banner">Not connected to the hub · retrying</div>}
+      {page.name === "devices" && (
+        <Devices home={hub.home} devices={hub.devices} rooms={rooms} connected={connected} testAlarm={hub.testAlarm} reref={hub.reref} />
+      )}
+      {!connected && (
+        <div className="hub-banner">
+          {hub.cloudError ??
+            (hub.hubSilentS != null
+              ? `The hub has not reported for ${ago(hub.hubSilentS).replace(" ago", "")} · showing its last report`
+              : "Not connected to the hub · retrying")}
+        </div>
+      )}
     </div>
   );
 }

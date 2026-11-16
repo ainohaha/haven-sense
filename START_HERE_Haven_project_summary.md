@@ -1,6 +1,6 @@
-# Haven: project summary and handoff (as of 2026-11-11)
+# Haven: project summary and handoff (as of 2026-11-16)
 
-Paste or attach this file at the start of a new Claude chat, together with `Haven_transcript.md` and the `code/` folder, so Claude knows where the project stands.
+Paste or attach this file at the start of a new Claude chat, together with `Haven_transcript.md` and the `code/` folder, so Claude knows where the project stands. The code is on GitHub at `ainohaha/haven-sense`; the newest work is on the branch `claude/haven-project-onboarding-a1c6vm` (not merged into `main` yet).
 
 **To Claude:** this is the Haven project for a Harvard phygital course. Work from the current code in `code/`. Don't start new sketches from scratch. **Never remove BOS (the camera gas-plume detection).** It is the core of the design.
 
@@ -29,12 +29,16 @@ Both boards are currently set to device `node-kids` / `aqi-kids`, in room `kids_
 
 | What | Path |
 |---|---|
-| Gas node sketch | `~/Documents/Arduino/haven_gas_node/haven_gas_node.ino` |
+| Gas node sketch | `~/Documents/Arduino/haven_gas_node/` with `haven_gas_node.ino`, `bos_node.h` and `canary_audio.h` (all three are needed; repo: `code/arduino/haven_gas_node/`) |
 | AQI unit sketch | `~/Documents/Arduino/haven_aqi_unit/haven_aqi_unit.ino` |
 | Hub backend (Flask) | `~/Documents/haven_hub/backend/haven_hub.py` |
 | Hub BOS detector | `~/Documents/haven_hub/backend/bos.py` |
-| Board simulator for testing | `~/Documents/haven_hub/backend/fake_devices.py` |
-| Dashboard (React/Vite) | `~/Documents/haven_hub/src/` (App.tsx, hub.ts, index.css). The built files are in `dist/`. |
+| Hub cloud link (Supabase) | `~/Documents/haven_hub/backend/cloud.py` |
+| Board simulator for testing | `~/Documents/haven_hub/backend/fake_devices.py` (camera scenes from `scenes.py`) |
+| BOS test tools | `backend/scenes.py`, `bos_replay.py`, `test_bos.py`; node: `code/arduino/tests/` |
+| Canary sound builder | `code/arduino/make_canary_audio.py` + `code/arduino/audio_src/` |
+| Cloud schema, push function, setup | `code/cloud/` (README.md) |
+| Dashboard (React/Vite) | `~/Documents/haven_hub/src/` (App.tsx, hub.ts, cloud.ts, index.css) and `public/` (manifest, sw.js, icons). The built files are in `dist/`. The build setup (index.html, main.tsx, vite config, lockfile, `public/assets/` Figma images) is only on the Mac, not in the repo. |
 | Pi installer | `~/Documents/haven_hub/pi/setup.sh` (also kiosk.sh) |
 | One-click Pi updater | `~/Desktop/Update Haven Pi.command` (the Mac must be on HavenHub) |
 | Course docs | `~/Desktop/Harvard/phygital/` |
@@ -48,13 +52,16 @@ Copies of all the code are in `code/` next to this file.
 ## 3. How it works
 
 **Data flow**
-- Each board POSTs JSON to `http://10.42.0.1:5000/api/ingest`. The hub replies `{"alarm":0|1|2}`, and the node drives its LED and speaker from that reply.
+- Each board POSTs JSON to `http://10.42.0.1:5000/api/ingest`. The hub replies `{"alarm":0|1|2, "hush_s":N}`, and the node drives its LED and speaker from that reply.
 - The hub pulls the gas node's camera stream (`:81/stream`, grayscale 240x240, JPEG quality 92) and runs `bos.py` on it.
 - Other endpoints:
   - `/api/state`: everything the dashboard shows
   - `/api/devices`
   - `/video/<device>.mjpg`: the overlay view; `?raw=1` gives the plain camera
   - `/api/reref/<device>`: re-learn the background
+  - `/api/hush/<room>`: POST = dismiss the alarm sound for 5 min, DELETE = sound again
+  - `/api/privacy/<device>`: privacy mode on/off (no picture anywhere, detection keeps running)
+  - `/api/record/<device>?label=&seconds=`: record a camera clip for tuning (plus `/mark?event=gas_on|gas_off`, `/stop`)
 - The boards find the hub at `HUB_IP = "10.42.0.1"`. Setting it to `""` makes them use mDNS (`haven.local`) instead.
 
 **Alarm rule (user decision)**
@@ -78,25 +85,51 @@ Copies of all the code are in `code/` next to this file.
 - CO2, VOC and NOx: partly placeholders.
 - CO and CH4 show "Warming up" for the first 5 minutes after power-on. The CH4 baseline is taken after warm-up.
 
-**BOS tuning** (the same rules in hub `bos.py` and the node fallback)
-- **Coverage:** watches the **whole camera view** (`watch_whole_view = True`); no areas are blacked out.
-- **Sensitivity:** `k_sigma 6`, `min_cluster_blocks 4`. These were raised after the user said it was "way too sensitive".
-- **Movement rejection:** a block counts as an object or person moving rather than gas when either:
-  - it shifts more than 2.5 px, or
-  - its brightness changes by more than 18.
+**BOS (redesigned 2026-11-16)**
 
-  If 2 or more blocks do this, detection pauses for 3 s.
-- **Confirmation:** a plume must persist for **2 s** before it confirms.
-- **Re-learning the scene:**
-  - after 30 s of a frozen change (camera bumped, object moved);
-  - after 15 s of a static blocker;
-  - after 10 s of a global change (lights).
-- **Camera:** 240x240 square, mounted upside down (`CAM_UPSIDE_DOWN true`, vflip + hmirror), grayscale, high-quality JPEG. Compression noise breaks BOS.
+Why: the old detector could never see a lighter or spray demo. A hand or aerosol mist made 2+ blocks look like "movement", and that paused ALL detection for 3 s, so a plume never confirmed while a hand was in view.
+
+- **Solid objects are handled locally.** A block counts as solid if the background no longer matches the reference after undoing the measured shift (normalised cross-correlation below 0.6), or if it shifts by more than 6 px. Plain blocks use a brightness change above 30. Solid blocks are masked, grown by 12 px and held for 0.7 s. The rest of the view is still watched, so gas next to a hand is seen. Detection only pauses when something covers more than 35% of the view, and then for 1.5 s.
+- **A plume must shimmer.** The cluster's frame-to-frame change has to exceed its own noise level. Shadows, moved objects and a bumped camera don't shimmer.
+- **Confirmation.** The alarm needs hits in 60% of the frames over 2 s. It clears after 1.5 s without a hit, but not while something solid covers the plume.
+- **Upkeep.** An object that stays put for 15 s, or a change that never shimmers for 30 s, is copied into the reference for those blocks only. Those blocks then re-measure their noise.
+- **Hub settings (`bos.py`).** Optical flow on contrast-normalised frames, 8 px blocks, a cluster of 6 blocks, k_sigma 5. About 20 ms per frame on a laptop.
+- **Node fallback (`bos_node.h`).** The same ideas without optical flow: 16 px blocks, a cluster of 3, an unwarped match with a 0.4 threshold, shimmer measured against a frame at least 100 ms old, and brightness matched by the median block.
+- **Synthetic results.** 11 scenes pass on both detectors: plume, hand+jet, aerosol, walker, hand wave, hand held still 20 s, lights, shadow, camera bump, walker+plume, and a still scene. The jet and aerosol alarm in 1.2 s with a hand in view. The hub still catches a plume shifting the background by about 0.15 px.
+- **NOT yet tuned on real clips.** Record them with `/api/record`, then run `python backend/bos_replay.py ~/haven_clips/<device>/<clip> --check`.
+- **Camera.** 240x240 square, mounted upside down, grayscale, JPEG q92, streamed at up to 15 fps.
+- **Overlay.** Orange density only, no boxes.
+- **Physical setup helps a lot.** Use a matte, high-contrast random-dot background 0.5-1 m behind the gas, focus on the background, and light it brightly so the locked exposure stays short.
+
+**Alarm sounds (gas node)**
+- The sounds are real canary song: xeno-canto XC347441 by Tero Linjama, licensed CC BY-NC-SA 4.0. The credit is in `code/arduino/audio_src/ATTRIBUTION.md`.
+- Attention plays a 1.4 s phrase once, from 27.63-28.99 s of the recording.
+- GET OUT loops a 4.9 s dense trill at full volume, from 7.18-12.18 s. The user chose canary song only, with no beeps or voice.
+- To change the passages, run `python make_canary_audio.py preview`, listen to `audio_src/preview/`, then `build --attention A-B --getout C-D`. Re-flash afterwards.
+- Volume is set by `ATTENTION_VOLUME` 0.5 and `GETOUT_VOLUME` 1.0 in the sketch. Lower GET OUT if the XIAO resets (brownout).
+- Bench test: `http://<node-ip>/song?name=attention|getout`.
+
+**Hush (dismiss), user decision: hush then re-arm**
+- Hush quiets the speaker for 5 min (`HUSH_S`). Screens and LEDs keep showing the real level.
+- It ends early if the level rises, for example Attention to GET OUT, or when the room clears.
+- It can be triggered from the hub screen, the phone, or `POST /api/hush/<room>`.
+
+**Privacy mode**
+- It is set per camera and saved in `~/.haven/settings.json` on the Pi.
+- While it is on, both video views show a placeholder, nothing is recorded, and BOS keeps running.
+
+**Cloud and phone (Supabase, user decision)**
+- `cloud.py` on the Pi only makes outgoing calls. It uploads readings every 10 s and events, through a SQLite outbox that keeps them while offline. It also uploads the latest state every 2 s. Every 2 s it checks for phone commands (hush, unhush, privacy, reref) and refuses any older than 2 min. Video is never uploaded.
+- The phone app is the same React app built with Supabase settings. It has email sign-in, live state, hush, privacy, alerts on/off, and no camera. Alerts come through Web Push from the `notify` Edge Function. On iPhone they need iOS 16.4+ and the app added to the Home Screen.
+- Internet for the Pi comes from a USB Wi-Fi adapter on wlan1. HavenHub stays on wlan0.
+- The cloud is off until `~/.haven/cloud.env` exists. Setup steps are in `code/cloud/README.md`.
 
 **Dashboard**
 - Home screen: an overall dial plus 4 rooms (Main bedroom, Kid's bedroom, Kitchen, Utility room).
 - Room page: 6 metric cards and the live camera.
-- Camera controls on the room page: **Plain camera / Show detection**, **Full screen / Exit full screen** (Esc also exits).
+- Camera controls on the room page: **Plain camera / Show detection**, **Privacy mode / Show camera**, **Full screen / Exit full screen** (Esc also exits).
+- **Hush alarm for 5 min** under the dial and on the room page while a room alerts; "Alarm hushed · m:ss left · Sound again" while hushed.
+- Phone layout (under 820 px): bottom tab bar, stacked cards.
 - Badges: "Gas plume detected" or "Possible gas, sensors normal".
 - History is stored in the browser's localStorage.
 
@@ -141,6 +174,16 @@ Copies of all the code are in `code/` next to this file.
 
 **Update, later on 2026-11-11:** the user reported that everything is working, i.e. items 1-5 above were resolved on the hardware. The code is now in GitHub (`ainohaha/haven-sense`).
 
+## 4b. Next steps (as of 2026-11-16)
+
+Nothing from 2026-11-16 is on the hardware yet.
+
+1. **Push the dashboard build files** from `~/Documents/haven_hub` to the repo: index.html, src/main.tsx, vite.config.*, tsconfig*, the lockfile and public/assets. The new screens were checked with a stand-in build setup and screenshots, not the real one.
+2. **Update the Mac copy.** Copy into `~/Documents/haven_hub`: `backend/haven_hub.py`, `bos.py`, `cloud.py`, `scenes.py`, `bos_replay.py`, `test_bos.py`, `fake_devices.py`, plus `src/` and `public/`. Then run `pnpm install` (it adds @supabase/supabase-js) and `pnpm build`. Then run `Update Haven Pi.command`, which now also copies cloud.py.
+3. **Flash the gas node** from the `haven_gas_node/` folder, which holds three files. Then try `/song?name=getout` and a hush.
+4. **Record real clips** and tune: lighter, aerosol, a person walking, a hand wave without gas, a still scene for 60 s, and lights switching. Use `/api/record`, then `bos_replay.py`. The methane column in each clip's `meta.jsonl` shows whether the SEN0565 reacts to butane. GET OUT for a lighter needs that.
+5. **Cloud.** Create the Supabase project, plug in the USB Wi-Fi adapter, add `cloud.env`, deploy `notify`, set up the webhook, and host the phone build. See `code/cloud/README.md` and `code/hub/README.md`. The cloud parts were tested against a mock Supabase and a local Postgres, not a live project.
+
 ## 5. History (short)
 
 - **2026-11-02/03:** first node firmware (camera BOS plume alert, LEDs, speaker chirp) and the first Pi hub.
@@ -153,3 +196,4 @@ Copies of all the code are in `code/` next to this file.
   - Square, flipped camera; plain/fullscreen buttons; whole-view BOS; lower sensitivity.
   - Blocked on getting the update onto the Pi: the Mac can't join the WPA3 hotspot. Later resolved.
   - Code pushed to GitHub. Sustained-CO escalation added to hub and node (exposure score on UL 2034 points); node compiles for XIAO_ESP32S3 core 3.3.2 with OPI PSRAM.
+- **2026-11-16:** Detection redesigned so a lighter or spray next to a hand is seen, with a synthetic test bench for the hub and the node and clip recording for real tuning. Overlay boxes removed. Privacy mode added. Real canary song from xeno-canto for Attention and GET OUT. Hush (dismiss) added. Supabase cloud link with phone commands and push alerts. The phone web app got sign-in, hush and privacy.
