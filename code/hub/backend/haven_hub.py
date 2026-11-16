@@ -29,6 +29,7 @@ The dashboard (../dist, built with `pnpm build`) is served at http://<pi>:5000/ 
 polls /api/state every 1-2 s. The room page shows <img src="{stream_url}">, which is
 the hub's relay of the camera with the plume overlay.
 """
+import json
 import logging
 import math
 import os
@@ -129,9 +130,62 @@ CAMERAS = {}            # device_id -> Camera
 
 
 def placeholder_jpeg(text):
+    """Grey 480x480 frame with centred text; '\\n' starts a new line."""
     img = np.full((480, 480, 3), 40, np.uint8)
-    cv2.putText(img, text, (16, 250), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (220, 220, 220), 2, cv2.LINE_AA)
+    lines = text.split("\n")
+    y = 250 - 18 * (len(lines) - 1)
+    for line in lines:
+        (w, _), _ = cv2.getTextSize(line, cv2.FONT_HERSHEY_SIMPLEX, 0.65, 2)
+        cv2.putText(img, line, (max(8, (480 - w) // 2), y), cv2.FONT_HERSHEY_SIMPLEX, 0.65,
+                    (220, 220, 220), 2, cv2.LINE_AA)
+        y += 36
     return cv2.imencode(".jpg", img)[1].tobytes()
+
+
+# ---------------------------------------------------------------------------
+# Settings that survive a restart (privacy mode per camera, ...)
+# ---------------------------------------------------------------------------
+SETTINGS_PATH = os.path.expanduser(os.environ.get("HAVEN_SETTINGS", "~/.haven/settings.json"))
+SETTINGS = {"privacy": {}}
+
+
+def load_settings():
+    try:
+        with open(SETTINGS_PATH) as f:
+            SETTINGS.update(json.load(f))
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        log.warning("settings: could not read %s (%s), using defaults", SETTINGS_PATH, e)
+
+
+def save_settings():
+    try:
+        os.makedirs(os.path.dirname(SETTINGS_PATH), exist_ok=True)
+        tmp = SETTINGS_PATH + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(SETTINGS, f, indent=2)
+        os.replace(tmp, SETTINGS_PATH)
+    except Exception as e:
+        log.warning("settings: could not save %s (%s)", SETTINGS_PATH, e)
+
+
+load_settings()
+
+# Privacy mode: the camera picture is never shown or relayed (kiosk, phone, recordings),
+# but the hub keeps running BOS on the stream, so gas detection stays on.
+PRIVACY_JPEG = placeholder_jpeg("Privacy mode\nGas detection is still on")
+
+
+def set_privacy(device_id, on):
+    with LOCK:
+        SETTINGS["privacy"][device_id] = bool(on)
+        save_settings()
+        cam = CAMERAS.get(device_id)
+        if cam:
+            cam.privacy = bool(on)
+    log.info("%s: privacy mode %s", device_id, "ON" if on else "off")
+    return bool(on)
 
 
 class Camera:
@@ -152,6 +206,7 @@ class Camera:
         self.raw_seq = 0
         self.raw_viewers = 0
         self.reref = False
+        self.privacy = bool(SETTINGS["privacy"].get(device_id, False))
         threading.Thread(target=camera_worker, args=(self,), daemon=True, name=f"cam-{device_id}").start()
 
     @property
@@ -170,7 +225,8 @@ class Camera:
         return dict(streaming=self.streaming, plume=self.plume, fps=round(self.fps, 1),
                     phase=self.status["phase"], usable=self.status["usable"], textured=self.status.get("textured", 0),
                     cluster=self.status["cluster"], max_ratio=round(self.status["max_ratio"], 2),
-                    disturbed=self.status["disturbed"], moving=bool(self.status.get("moving")))
+                    disturbed=self.status["disturbed"], moving=bool(self.status.get("moving")),
+                    privacy=self.privacy)
 
 
 def read_mjpeg(url):
@@ -217,6 +273,8 @@ def camera_worker(cam):
                 frames += 1
                 if now - fps_t0 >= 2:
                     cam.fps, frames, fps_t0 = frames / (now - fps_t0), 0, now
+                if cam.privacy:
+                    continue   # detection above still ran; nothing visual is kept or encoded
                 if cam.raw_viewers > 0:
                     cam.raw_jpeg = jpg
                     cam.raw_seq += 1
@@ -294,7 +352,7 @@ def room_state(room_id, now):
     state = dict(id=room_id, name=ROOM_NAMES.get(room_id, room_id), level="no_device",
                  label=LABELS["no_device"], alarm=0, fill=0.0, degraded=False,
                  stream_url=None, streaming=False, camera=None, plume=False, metrics=[],
-                 worst_metric=None, co_exposure=0.0)
+                 worst_metric=None, co_exposure=0.0, privacy=False)
     if not devs:
         return state
 
@@ -318,6 +376,7 @@ def room_state(room_id, now):
             state["stream_url"] = f"/video/{dev_id}.mjpg"
             state["streaming"] = cam.streaming
             state["camera"] = dict(device=dev_id, **cam.summary())
+            state["privacy"] = cam.privacy
             if cam.faulty:
                 state["degraded"] = True
             if cam.plume:
@@ -461,6 +520,17 @@ def reref(device_id):
     return jsonify(ok=True)
 
 
+@app.route("/api/privacy/<device_id>", methods=["GET", "POST"])
+def privacy(device_id):
+    """GET: is privacy mode on? POST {"on": true|false}: switch it (detection keeps running)."""
+    if request.method == "POST":
+        d = request.get_json(force=True, silent=True) or {}
+        if "on" not in d:
+            return jsonify(error='send {"on": true} or {"on": false}'), 400
+        set_privacy(device_id, d["on"])
+    return jsonify(device=device_id, privacy=bool(SETTINGS["privacy"].get(device_id, False)))
+
+
 @app.get("/video/<device_id>.mjpg")
 def video(device_id):
     cam = CAMERAS.get(device_id)
@@ -475,11 +545,23 @@ def video(device_id):
         else:
             cam.viewers += 1
         seq = -1
+        last_sent = 0.0
         try:
             while True:
-                cur = cam.raw_seq if raw else cam.jpeg_seq
-                if cur != seq:
-                    seq, jpg = cur, (cam.raw_jpeg if raw else cam.jpeg)
+                if cam.privacy:
+                    # Re-send the placeholder now and then so the viewer's connection stays alive
+                    if seq != "privacy" or time.time() - last_sent > 2:
+                        seq, jpg = "privacy", PRIVACY_JPEG
+                    else:
+                        jpg = None
+                else:
+                    cur = cam.raw_seq if raw else cam.jpeg_seq
+                    if cur != seq:
+                        seq, jpg = cur, (cam.raw_jpeg if raw else cam.jpeg)
+                    else:
+                        jpg = None
+                if jpg is not None:
+                    last_sent = time.time()
                     yield (b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n" % len(jpg)
                            + jpg + b"\r\n")
                 time.sleep(0.05)

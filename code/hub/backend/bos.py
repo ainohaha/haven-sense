@@ -232,8 +232,8 @@ class BOSDetector:
 
     # ---------------------------------------------------------------
     def overlay(self, gray, scale=2):
-        """Color frame for the dashboard: ignored blocks darkened, flow shown as heat,
-        over-threshold blocks outlined."""
+        """Color frame for the dashboard: ignored blocks darkened, gas density shown as orange heat
+        (no boxes)."""
         bs = self.p["block_size"]
         img = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR).astype(np.float32)
         if self.usable is not None:
@@ -261,11 +261,6 @@ class BOSDetector:
         img = np.clip(img, 0, 255).astype(np.uint8)
         img = cv2.resize(img, None, fx=scale, fy=scale, interpolation=cv2.INTER_NEAREST)
 
-        if self.phase == "run" and self.ratio_map is not None:
-            color = (40, 40, 220) if self.alarm else (255, 255, 255)
-            for y, x in zip(*np.nonzero(self.ratio_map > 1.0)):
-                cv2.rectangle(img, (x * bs * scale, y * bs * scale),
-                              ((x + 1) * bs * scale - 1, (y + 1) * bs * scale - 1), color, 2)
         if self.phase == "run" and self.last.get("moving"):
             cv2.putText(img, "Movement in view - not gas", (12, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.7,
                         (255, 255, 255), 2, cv2.LINE_AA)
