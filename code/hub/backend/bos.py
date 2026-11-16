@@ -1,23 +1,37 @@
 """Background-oriented schlieren (BOS) plume detector, hub side.
 
-Same pipeline as the node's fallback detector, but the per-block score is the mean
-dense optical flow (Farneback) between the reference and the current frame, i.e. the
-apparent background displacement in pixels, instead of the node's |diff| / gradient
-approximation.
+A gas plume bends light, so the textured background behind it appears to shift by a
+fraction of a pixel and to shimmer. Solid things (a hand, a person, a spray can) instead
+hide the background. The detector:
 
-  1. Average N_REF frames into a reference of the still scene.
-  2. Split into BS x BS blocks and watch all of them (watch_whole_view). Plain blocks get
-     their own noise threshold; textured ones are the most sensitive.
-  3. Measure each block's normal flow noise over N_NOISE frames -> per-block threshold.
-  4. Each frame: brightness-match, flow vs reference, per-block mean magnitude.
-  5. Blocks where something solid moved in front of the background (a person, a hand, a
-     pet) are "occluded": the background shifts by more than a plume can bend it, or the
-     block's brightness changes. While anything is occluded, and for a few seconds after,
-     nothing counts as a plume.
-  6. A contiguous cluster of over-threshold blocks lasting CONFIRM_S = alarm.
-     Most of the frame changing at once = camera bump / lighting, re-learn the reference.
+  1. Averages N_REF frames into a reference of the still scene and measures each block's
+     normal noise over N_NOISE frames (flow magnitude and frame-to-frame flicker).
+  2. Each frame: local contrast normalisation (shadows, haze and lights matter less), dense
+     optical flow (Farneback) from the reference, mean flow per BS x BS block.
+  3. Solid-object test per block, LOCAL to where it happens:
+       detailed block: after undoing the measured flow, does the background still match the
+       reference? (normalised cross-correlation). Gas and thin mist keep the texture, so the
+       match stays high; a hand replaces it, so the match collapses. A shift too large for
+       gas also counts as solid.
+       plain block: a large brightness change.
+     Solid blocks, grown by OCCL_DILATE_PX (flow spills past an object's edge) and held for
+     OCCL_DECAY_S, are left out. Everything else keeps being watched, so a lighter or spray
+     next to a hand is still seen. Only an occluder covering BIG_OCCLUDER_FRAC of the view
+     (someone right in front of the camera) pauses detection, for MOTION_COOLDOWN_S.
+  4. A plume = a contiguous cluster of over-threshold blocks that also SHIMMERS (flicker
+     above its noise). A shadow, a moved object or a bumped camera gives a steady change
+     and fails this.
+  5. Alarm when hits fill CONFIRM_FRAC of the last CONFIRM_WINDOW_S. Clear after CLEAR_S
+     without a hit (time when the plume's area is hidden by something solid doesn't count).
+  6. Upkeep: an object that arrives and stays put for STATIC_OCCLUSION_S, or a change that
+     never shimmers for FROZEN_S, is copied into the reference for those blocks only, which
+     then re-measure their noise (N_NOISE frames, not watched meanwhile). Most
+     of the view changing at once for DISTURB_S (camera moved) re-learns everything.
+
+Tune with bos_replay.py on synthetic scenes (scenes.py) and recorded clips.
 """
 
+import collections
 import logging
 import time
 
@@ -27,38 +41,50 @@ import numpy as np
 log = logging.getLogger("bos")
 
 DEFAULTS = {
-    "block_size": 16,
-    "n_ref": 16,             # frames averaged into the reference
-    "n_noise": 30,           # frames used to measure per-block noise
-    "k_sigma": 6.0,          # threshold = noise mean + k_sigma * noise std (higher = less sensitive)
-    "min_thresh": 0.05,      # floor on threshold, px of displacement
-    "watch_whole_view": True,# run BOS on every block of the picture, plain areas too
-    "min_texture": 3.0,      # mean gradient per pixel that counts as "textured" (more sensitive);
-                             # with watch_whole_view False, blocks below this are ignored
-    "min_cluster_blocks": 4, # touching active blocks for a frame to count as a hit
-    "global_frac": 0.6,      # above this fraction active = global change, not plume
-    "confirm_s": 2.0,        # a plume must keep showing this long (fast movement is over sooner)
-    "confirm_gap_frames": 2, # missed frames tolerated inside that time (plumes flicker)
-    "clear_frames": 15,
-    "disturb_s": 10,         # global change this long = camera moved / lighting changed: re-learn
-    # Moving people and objects. Gas bends the background by about a pixel at most and keeps
-    # its brightness; something solid passing in front shifts it far more or changes brightness.
-    "max_shift_px": 2.5,     # block flow above this = solid object, not gas
-    "max_bright_change": 18, # block brightness change (0-255, after global match) above this = solid object
-    "motion_blocks": 2,      # this many occluded blocks = something is moving in view
-    "motion_cooldown_s": 3.0,# keep ignoring plumes this long after the movement stops
-    "static_occlusion_s": 15,# an object that arrived and stays put this long becomes part of the scene
-    "reref_interval_s": 600, # refresh the reference when quiet this long
-    # A plume shimmers, so its blocks change from frame to frame. Something that moved and
-    # then stayed put (camera bumped, object set down) gives the same high score every frame.
-    "frozen_flux": 0.4,      # mean frame-to-frame change of active blocks (in thresholds) below this = not moving
-    "frozen_s": 30,          # a "plume" that has not moved for this long is a scene change: re-learn
+    "block_size": 8,
+    "n_ref": 16,              # frames averaged into the reference
+    "n_noise": 50,            # frames used to measure per-block noise
+    "k_sigma": 5.0,           # threshold = noise mean + k_sigma * noise std (higher = less sensitive)
+    "min_thresh": 0.05,       # floor on the flow threshold, px
+    "min_flicker_thresh": 0.05,  # floor on the flicker threshold, px per frame
+    "watch_whole_view": True, # watch every block, plain areas too
+    "min_texture": 3.0,       # mean gradient per pixel that counts as detailed (the "textured"
+                              # count; with watch_whole_view False only these are watched)
+    "lcn_sigma": 4.0,         # local contrast normalisation scale, px (0 = off)
+    "lcn_floor": 4.0,         # local contrast below this (grey levels) counts as flat
+    "flow_winsize": 11,
+    "flow_levels": 2,
+    # Solid objects
+    "ref_std_min": 4.0,       # block contrast (grey levels) needed for the match test
+    "ncc_min": 0.6,           # background match below this = something solid in front
+    "max_shift_px": 6.0,      # block flow above this = solid object, not gas
+    "max_bright_change": 30,  # plain block brightness change (after global match) = solid
+    "occl_dilate_px": 12,     # grow solid areas by this (flow spills past an object's edge)
+    "occl_decay_s": 0.7,      # keep a block masked this long after it was last solid
+    "big_occluder_frac": 0.35,  # solid over this fraction of the view = pause detection
+    "motion_cooldown_s": 1.5,
+    # Plume decision
+    "min_cluster_blocks": 6,  # touching active blocks for a hit
+    "cluster_flicker_min": 1.0,  # the cluster's mean flicker / flicker threshold must reach this
+    "global_frac": 0.6,       # above this fraction active = global change, not a plume
+    "confirm_window_s": 2.0,
+    "confirm_frac": 0.6,      # share of frames with a hit within the window
+    "clear_s": 1.5,           # no hit this long = plume clear
+    # Upkeep
+    "disturb_s": 10,          # global change this long = camera moved: re-learn everything
+    "static_occlusion_s": 15, # object that stays put this long joins the reference (its blocks only)
+    "frozen_s": 30,           # change that never shimmers this long joins the reference
+    "reref_interval_s": 600,  # full refresh when quiet this long
 }
 
 
 class BOSDetector:
     def __init__(self, params=None):
+        unknown = set(params or {}) - set(DEFAULTS)
+        if unknown:
+            raise ValueError(f"unknown BOS parameter(s): {', '.join(sorted(unknown))}")
         self.p = {**DEFAULTS, **(params or {})}
+        self.alarm = False
         self.reset()
 
     def reset(self, now=None):
@@ -67,61 +93,122 @@ class BOSDetector:
         self.phase = "ref"
         self.ref_acc = None
         self.ref_count = 0
-        self.noise = []
-        self.ref = None
-        self.usable = None
-        self.textured = None
-        self.thr = None
-        self.clear_streak = self.miss_run = 0
-        self.hit_since = self.disturb_since = self.occl_since = None
-        self.motion_until = 0.0
-        self.occluded = None
-        self.prev_occluded = None
+        self.noise, self.noise_flick = [], []
+        self.ref = self.ref_f = self.ref_lcn = None
+        self.usable = self.textured = self.strong = None
+        self.thr = self.flick_thr = None
+        self.prev_flow = self.flow = self.mag = None
+        self.hits = collections.deque()
+        self.last_hit = now
         self.ref_time = now
-        if not hasattr(self, "alarm"):
-            self.alarm = False
-            self.last_hit = now
-        self.last = {"usable": 0, "active": 0, "cluster": 0, "max_ratio": 0.0, "disturbed": False}
+        self.motion_until = 0.0
+        self.disturb_since = None
+        self.solid_since = self.masked_until = self.frozen_since = None
+        self.rl = None                # blocks re-measuring their noise after joining the reference
+        self.masked = None
+        self.plume_blocks = None
         self.ratio_map = None
-        self.mag = None
-        self.prev_ratio = None
-        self.frozen_since = None
+        self.last = {"usable": 0, "active": 0, "cluster": 0, "max_ratio": 0.0, "disturbed": False,
+                     "moving": False, "occluded": 0, "masked": 0, "flicker": 0.0, "hit": False,
+                     "hidden": False}
 
     # ---------------------------------------------------------------
-    def _blocks(self, img):
+    def _blocks(self, img, op="mean"):
         bs = self.p["block_size"]
         h, w = img.shape[:2]
         by, bx = h // bs, w // bs
-        return img[: by * bs, : bx * bs].reshape(by, bs, bx, bs).mean(axis=(1, 3))
+        v = img[: by * bs, : bx * bs].reshape(by, bs, bx, bs)
+        return v.mean(axis=(1, 3)) if op == "mean" else v.max(axis=(1, 3))
 
-    def _flow_mag(self, gray):
-        mean = float(gray.mean())
-        scale = self.ref_mean / mean if mean > 1 else 1.0
-        cur = np.clip(gray.astype(np.float32) * scale, 0, 255).astype(np.uint8)
-        self.cur = cur
-        flow = cv2.calcOpticalFlowFarneback(
-            self.ref, cur, None, pyr_scale=0.5, levels=2, winsize=15,
-            iterations=3, poly_n=5, poly_sigma=1.1, flags=0)
-        return np.hypot(flow[..., 0], flow[..., 1])
+    def _to_px(self, blk, shape, edge=False):
+        """Block map -> pixel map of the given shape (edge=True repeats the last block)."""
+        bs = self.p["block_size"]
+        px = np.kron(blk.astype(np.float32), np.ones((bs, bs), np.float32))
+        pad = ((0, shape[0] - px.shape[0]), (0, shape[1] - px.shape[1]))
+        return np.pad(px, pad, mode="edge") if edge else np.pad(px, pad)
+
+    def _lcn(self, img):
+        """Local contrast normalisation to 8 bit: texture stays, shadows/haze/lights mostly go."""
+        s = self.p["lcn_sigma"]
+        f = img.astype(np.float32)
+        if s <= 0:
+            return np.clip(f, 0, 255).astype(np.uint8)
+        d = f - cv2.GaussianBlur(f, (0, 0), s)
+        sd = np.sqrt(cv2.GaussianBlur(d * d, (0, 0), s))
+        n = d / np.maximum(sd, self.p["lcn_floor"])
+        return np.clip(128 + 40 * n, 0, 255).astype(np.uint8)
+
+    def _flow(self, cur_lcn):
+        return cv2.calcOpticalFlowFarneback(
+            self.ref_lcn, cur_lcn, None, pyr_scale=0.5, levels=self.p["flow_levels"],
+            winsize=self.p["flow_winsize"], iterations=3, poly_n=5, poly_sigma=1.1, flags=0)
+
+    def _block_ncc(self, cur_f, flow):
+        """Zero-mean normalised cross-correlation per block between the reference and the
+        current frame with the measured flow undone (so a refractive shift still matches).
+        Also returns the current frame's block means."""
+        if getattr(self, "_grid", (None,))[0] != cur_f.shape:
+            yy, xx = np.mgrid[0:cur_f.shape[0], 0:cur_f.shape[1]].astype(np.float32)
+            self._grid = (cur_f.shape, xx, yy)
+        _, xx, yy = self._grid
+        b = cv2.remap(cur_f, xx + flow[..., 0], yy + flow[..., 1], cv2.INTER_LINEAR,
+                      borderMode=cv2.BORDER_REPLICATE)
+        a = self.ref_f
+        ma, mb = self.ref_blocks, self._blocks(b)
+        cov = self._blocks(a * b) - ma * mb
+        va = self.ref_sq_blocks - ma * ma
+        vb = self._blocks(b * b) - mb * mb
+        return cov / np.sqrt(np.maximum(va * vb, 1e-6)), self._blocks(cur_f)
+
+    def _set_reference(self, ref_f):
+        self.ref_f = ref_f.astype(np.float32)
+        self.ref = np.clip(self.ref_f, 0, 255).astype(np.uint8)
+        self.ref_lcn = self._lcn(self.ref)
+        self.ref_blocks = self._blocks(self.ref_f)
+        self.ref_sq_blocks = self._blocks(self.ref_f * self.ref_f)
+        blk_std = np.sqrt(np.maximum(self.ref_sq_blocks - self.ref_blocks ** 2, 0))
+        self.strong = blk_std >= self.p["ref_std_min"]          # enough contrast for the match test
+        gx = cv2.Sobel(self.ref_f, cv2.CV_32F, 1, 0, ksize=3) / 8.0
+        gy = cv2.Sobel(self.ref_f, cv2.CV_32F, 0, 1, ksize=3) / 8.0
+        self.textured = self._blocks(np.abs(gx) + np.abs(gy)) >= self.p["min_texture"]
 
     def _finish_reference(self):
-        ref = self.ref_acc / self.ref_count
-        self.ref = np.clip(ref, 0, 255).astype(np.uint8)
-        self.ref_mean = float(ref.mean())
-        self.ref_blocks = self._blocks(ref)
-        # Sobel 3x3 is 8x the per-pixel central difference, so /8 matches the node's units
-        gx = cv2.Sobel(ref, cv2.CV_32F, 1, 0, ksize=3) / 8.0
-        gy = cv2.Sobel(ref, cv2.CV_32F, 0, 1, ksize=3) / 8.0
-        self.textured = self._blocks(np.abs(gx) + np.abs(gy)) >= self.p["min_texture"]
-        self.usable = np.ones_like(self.textured) if self.p["watch_whole_view"] else self.textured
+        self._set_reference(self.ref_acc / self.ref_count)
+        self.usable = np.ones_like(self.textured) if self.p["watch_whole_view"] else self.textured.copy()
         self.phase = "noise"
 
     def _finish_noise(self, now):
+        p = self.p
         n = np.stack(self.noise)
-        self.thr = np.maximum(n.mean(0) + self.p["k_sigma"] * n.std(0), self.p["min_thresh"])
-        self.noise = []
+        self.thr = np.maximum(n.mean(0) + p["k_sigma"] * n.std(0), p["min_thresh"])
+        f = np.stack(self.noise_flick)
+        self.flick_thr = np.maximum(f.mean(0) + p["k_sigma"] * f.std(0), p["min_flicker_thresh"])
+        self.noise, self.noise_flick = [], []
+        shape = self.thr.shape
+        self.solid_since = np.full(shape, np.nan)
+        self.masked_until = np.zeros(shape)
+        self.frozen_since = np.full(shape, np.nan)
+        self.rl = dict(mask=np.zeros(shape, bool), n=np.zeros(shape, int), f_n=np.zeros(shape, int),
+                       s=np.zeros(shape), s2=np.zeros(shape), f=np.zeros(shape), f2=np.zeros(shape))
         self.phase = "run"
         self.ref_time = now
+
+    def _absorb(self, blocks, cur_f, now, why):
+        """Copy the current picture into the reference for these blocks only."""
+        if not blocks.any():
+            return
+        px = self._to_px(blocks, cur_f.shape) > 0
+        ref = self.ref_f.copy()
+        ref[px] = cur_f[px]
+        self._set_reference(ref)
+        self.solid_since[blocks] = np.nan
+        self.frozen_since[blocks] = np.nan
+        rl = self.rl
+        rl["mask"] |= blocks          # new content, new noise: re-measure it before watching
+        for k in ("n", "f_n", "s", "s2", "f", "f2"):
+            rl[k][blocks] = 0
+        self.prev_flow = None
+        log.info("BOS: %s; %d blocks joined the reference", why, int(blocks.sum()))
 
     # ---------------------------------------------------------------
     def process(self, gray, now=None):
@@ -140,89 +227,139 @@ class BOSDetector:
                 self._finish_reference()
             return self.status()
 
-        mag = self._flow_mag(gray)
+        cur_f = gray.astype(np.float32)
+        flow = self._flow(self._lcn(gray))
+        mag = np.hypot(flow[..., 0], flow[..., 1])
         score = np.where(self.usable, self._blocks(mag), 0.0)
-        self.mag = mag
+        had_prev = self.prev_flow is not None
+        if had_prev:
+            d = flow - self.prev_flow
+            flick = self._blocks(np.hypot(d[..., 0], d[..., 1]))
+        else:
+            flick = np.zeros_like(score)
+        self.prev_flow, self.flow, self.mag = flow, flow, mag
 
         if self.phase == "noise":
             self.noise.append(score)
+            if had_prev:
+                self.noise_flick.append(flick)
             if len(self.noise) >= p["n_noise"]:
                 self._finish_noise(now)
             return self.status()
 
-        n_usable = int(self.usable.sum())
-        ratio = np.where(self.usable, score / self.thr, 0.0)
+        usable = self.usable
+        n_usable = int(usable.sum())
 
-        # Something solid moving in view? (see max_shift_px / max_bright_change)
-        bdiff = self._blocks(self.cur.astype(np.float32)) - self.ref_blocks
+        # ---- solid objects, handled where they are ----
+        ncc, cur_blocks = self._block_ncc(cur_f, flow)
+        bdiff = cur_blocks - self.ref_blocks
         if n_usable:
-            bdiff -= np.median(bdiff[self.usable])
-        # flow is only a reliable pixel shift on textured blocks; brightness works everywhere
-        occluded = self.usable & ((self.textured & (score > p["max_shift_px"]))
-                                  | (np.abs(bdiff) > p["max_bright_change"]))
-        n_occ = int(occluded.sum())
-        if n_occ >= p["motion_blocks"]:
+            bdiff = bdiff - np.median(bdiff[usable])
+        solid = usable & np.where(self.strong, (ncc < p["ncc_min"]) | (score > p["max_shift_px"]),
+                                  np.abs(bdiff) > p["max_bright_change"])
+        n_solid = int(solid.sum())
+        if n_usable and n_solid / n_usable > p["big_occluder_frac"]:
             self.motion_until = now + p["motion_cooldown_s"]
         moving = now < self.motion_until
-        # an object that arrived and then stayed put becomes part of the scene
-        if n_occ >= p["motion_blocks"] and self.prev_occluded is not None and \
-                (occluded & self.prev_occluded).sum() >= 0.8 * max(n_occ, int(self.prev_occluded.sum())):
-            self.occl_since = self.occl_since or now
-        else:
-            self.occl_since = None
-        self.prev_occluded = occluded
-        self.occluded = occluded
+        if n_solid:
+            k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * p["occl_dilate_px"] + 1,) * 2)
+            grown = cv2.dilate(self._to_px(solid, gray.shape).astype(np.uint8), k)
+            self.masked_until[self._blocks(grown, "max") > 0] = now + p["occl_decay_s"]
+        rl = self.rl
+        if rl["mask"].any():
+            m = rl["mask"]
+            rl["n"][m] += 1
+            rl["s"][m] += score[m]
+            rl["s2"][m] += score[m] ** 2
+            if had_prev:
+                rl["f_n"][m] += 1
+                rl["f"][m] += flick[m]
+                rl["f2"][m] += flick[m] ** 2
+            done = m & (rl["n"] >= p["n_noise"]) & (rl["f_n"] >= 2)
+            if done.any():
+                n, fn = rl["n"][done], rl["f_n"][done]
+                sm, fm = rl["s"][done] / n, rl["f"][done] / fn
+                ssd = np.sqrt(np.maximum(rl["s2"][done] / n - sm ** 2, 0))
+                fsd = np.sqrt(np.maximum(rl["f2"][done] / fn - fm ** 2, 0))
+                self.thr[done] = np.maximum(sm + p["k_sigma"] * ssd, p["min_thresh"])
+                self.flick_thr[done] = np.maximum(fm + p["k_sigma"] * fsd, p["min_flicker_thresh"])
+                rl["mask"][done] = False
+        masked = usable & ((now < self.masked_until) | rl["mask"])
+        self.masked = masked
+        self.solid_since[~solid] = np.nan
+        self.solid_since[solid & np.isnan(self.solid_since)] = now
 
-        active = (ratio > 1.0) & ~occluded
+        # ---- plume candidates: clusters that also shimmer ----
+        ratio = np.where(usable, score / self.thr, 0.0)
+        fl_ratio = flick / self.flick_thr if had_prev else np.zeros_like(ratio)
+        active = (ratio > 1.0) & usable & ~masked
         n_active = int(active.sum())
-        cluster = 0
+        cluster, flicker, best = 0, 0.0, None
         if n_active:
-            n, _, stats, _ = cv2.connectedComponentsWithStats(active.astype(np.uint8), connectivity=4)
-            cluster = int(stats[1:, cv2.CC_STAT_AREA].max()) if n > 1 else 0
-        disturbed = n_usable > 0 and (n_active + n_occ) / n_usable > p["global_frac"]
-        hit = not disturbed and not moving and cluster >= p["min_cluster_blocks"]
+            n, labels, stats, _ = cv2.connectedComponentsWithStats(active.astype(np.uint8), connectivity=4)
+            largest = (0, 0.0)
+            for c in range(1, n):
+                area = int(stats[c, cv2.CC_STAT_AREA])
+                if area < p["min_cluster_blocks"]:
+                    largest = max(largest, (area, 0.0))
+                    continue
+                comp = labels == c
+                fk = float(fl_ratio[comp].mean())
+                largest = max(largest, (area, fk))
+                if fk >= p["cluster_flicker_min"] and (best is None or area > cluster):
+                    cluster, flicker, best = area, fk, comp
+            if best is None:
+                cluster, flicker = largest
+        disturbed = n_usable > 0 and (n_active + n_solid) / n_usable > p["global_frac"]
+        hit = best is not None and not disturbed and not moving
 
+        # ---- confirm / clear ----
+        hidden = False
         if hit:
-            self.hit_since = self.hit_since or now
-            self.miss_run = self.clear_streak = 0
             self.last_hit = now
-        else:
-            self.clear_streak += 1
-            self.miss_run += 1
-            if self.miss_run > p["confirm_gap_frames"]:
-                self.hit_since = None
-        self.disturb_since = (self.disturb_since or now) if disturbed else None
-
-        if not self.alarm and self.hit_since and now - self.hit_since >= p["confirm_s"]:
+            self.plume_blocks = best
+        elif self.alarm and self.plume_blocks is not None:
+            # the plume's area is hidden by something solid: can't tell, so it doesn't count as clear
+            hidden = moving or masked[self.plume_blocks].mean() >= 0.5
+            if hidden:
+                self.last_hit = now
+        self.hits.append((now, hit))
+        while self.hits and self.hits[0][0] < now - p["confirm_window_s"]:
+            self.hits.popleft()
+        span = now - self.hits[0][0]
+        frac = sum(h for _, h in self.hits) / len(self.hits)
+        if not self.alarm and hit and span >= 0.9 * p["confirm_window_s"] and frac >= p["confirm_frac"]:
             self.alarm = True
-        if self.alarm and self.clear_streak >= p["clear_frames"] and not moving:
+        if self.alarm and now - self.last_hit >= p["clear_s"]:
             self.alarm = False
 
-        # Is the change still moving? (see frozen_flux)
-        flux = None
-        if hit and self.prev_ratio is not None and n_active:
-            flux = float(np.abs(ratio - self.prev_ratio)[active].mean())
-        self.prev_ratio = ratio
-        if flux is not None and flux < p["frozen_flux"]:
-            self.frozen_since = self.frozen_since or now
-        else:
-            self.frozen_since = None
+        # ---- steady changes that never shimmer ----
+        steady = active & (fl_ratio < p["cluster_flicker_min"])
+        self.frozen_since[~steady] = np.nan
+        self.frozen_since[steady & np.isnan(self.frozen_since)] = now
 
-        self.ratio_map = np.where(occluded, 0.0, ratio)
+        self.disturb_since = (self.disturb_since or now) if disturbed else None
+        self.ratio_map = np.where(masked, 0.0, ratio)
         self.last = {"usable": n_usable, "active": n_active, "cluster": cluster,
-                     "max_ratio": float(self.ratio_map.max()) if n_usable else 0.0, "disturbed": bool(disturbed),
-                     "moving": bool(moving), "occluded": n_occ}
+                     "max_ratio": float(self.ratio_map.max()) if n_usable else 0.0,
+                     "disturbed": bool(disturbed), "moving": bool(moving), "occluded": n_solid,
+                     "masked": int(masked.sum()), "flicker": round(flicker, 2), "hit": bool(hit),
+                     "hidden": bool(hidden)}
 
-        if self.frozen_since and now - self.frozen_since > p["frozen_s"]:
-            log.warning("BOS: change has not moved for %ds, so it is not gas (camera or object moved). "
-                        "Re-learning the scene.", p["frozen_s"])
-            self.alarm = False
+        # ---- upkeep ----
+        static = solid & (now - self.solid_since > p["static_occlusion_s"])
+        frozen = steady & (now - self.frozen_since > p["frozen_s"])
+        keep = best if (hit and best is not None) else np.zeros_like(solid)
+        if not self.alarm and self.disturb_since and now - self.disturb_since > p["disturb_s"]:
+            log.info("BOS: most of the view changed (camera moved?). Re-learning the scene.")
             self.reset(now)
-        elif self.occl_since and now - self.occl_since > p["static_occlusion_s"]:
-            log.info("BOS: something was put in view and stayed. Re-learning the scene.")
-            self.reset(now)  # keeps any alarm already raised
-        elif not self.alarm and self.disturb_since and now - self.disturb_since > p["disturb_s"]:
-            self.reset(now)  # camera moved or lighting changed
+        elif static.any():
+            # take in the object's whole masked footprint: its soft edges were hidden, not solid
+            k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * p["occl_dilate_px"] + 1,) * 2)
+            grown = self._blocks(cv2.dilate(self._to_px(static, gray.shape).astype(np.uint8), k), "max") > 0
+            self._absorb(grown & usable & ~keep, cur_f, now, "something was put in view and stayed")
+        elif frozen.any():
+            self._absorb(frozen & ~keep, cur_f, now, "a change that does not shimmer (not gas)")
         elif (not self.alarm and now - self.last_hit > p["reref_interval_s"]
               and now - self.ref_time > p["reref_interval_s"]):
             self.reset(now)
@@ -234,35 +371,25 @@ class BOSDetector:
 
     # ---------------------------------------------------------------
     def overlay(self, gray, scale=2):
-        """Color frame for the dashboard: ignored blocks darkened, gas density shown as orange heat
-        (no boxes)."""
-        bs = self.p["block_size"]
+        """Colour frame for the dashboard: gas density as an orange haze, no boxes.
+        Areas hidden by a solid object are not painted."""
         img = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR).astype(np.float32)
-        if self.usable is not None:
-            dark = np.kron(~self.usable, np.ones((bs, bs))).astype(bool)
-            dark = np.pad(dark, ((0, img.shape[0] - dark.shape[0]), (0, img.shape[1] - dark.shape[1])),
-                          constant_values=True)
-            img[dark] *= 0.3
+        unwatched = None
+        if self.usable is not None and not self.usable.all():
+            unwatched = self._to_px(~self.usable, gray.shape) > 0
+            img[unwatched] *= 0.3
         if self.phase == "run" and self.mag is not None and self.thr is not None:
-            # Heat where flow exceeds half of the local threshold
-            thr_px = np.kron(self.thr, np.ones((bs, bs)))
-            thr_px = np.pad(thr_px, ((0, img.shape[0] - thr_px.shape[0]), (0, img.shape[1] - thr_px.shape[1])),
-                            mode="edge")
+            thr_px = self._to_px(self.thr, gray.shape, edge=True)
             heat = np.clip((self.mag / thr_px - 0.5) / 1.5, 0, 1).astype(np.float32)
-            if self.usable is not None:
-                heat[dark] = 0   # before the blur too, so ignored blocks don't glow onto their neighbours' edges
-            if self.occluded is not None:
-                occ = np.kron(self.occluded, np.ones((bs, bs))).astype(bool)
-                occ = np.pad(occ, ((0, img.shape[0] - occ.shape[0]), (0, img.shape[1] - occ.shape[1])))
-                heat[occ] = 0    # a person or object passing: not gas, don't paint it
+            if self.masked is not None:
+                heat[self._to_px(self.masked, gray.shape) > 0] = 0
+            if unwatched is not None:
+                heat[unwatched] = 0
             heat = cv2.GaussianBlur(heat, (0, 0), 3)
-            if self.usable is not None:
-                heat[dark] = 0
-            warm = np.array([40, 90, 230], np.float32)  # BGR orange-red
+            warm = np.array([40, 90, 230], np.float32)  # BGR orange
             img = img * (1 - heat[..., None] * 0.75) + warm * (heat[..., None] * 0.75)
         img = np.clip(img, 0, 255).astype(np.uint8)
         img = cv2.resize(img, None, fx=scale, fy=scale, interpolation=cv2.INTER_NEAREST)
-
         if self.phase == "run" and self.last.get("moving"):
             cv2.putText(img, "Movement in view - not gas", (12, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.7,
                         (255, 255, 255), 2, cv2.LINE_AA)
