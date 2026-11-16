@@ -61,8 +61,9 @@ class BOSDetector:
         self.p = {**DEFAULTS, **(params or {})}
         self.reset()
 
-    def reset(self):
+    def reset(self, now=None):
         """Start (re)learning the still scene. Keeps the alarm state."""
+        now = time.time() if now is None else now
         self.phase = "ref"
         self.ref_acc = None
         self.ref_count = 0
@@ -76,10 +77,10 @@ class BOSDetector:
         self.motion_until = 0.0
         self.occluded = None
         self.prev_occluded = None
-        self.ref_time = time.time()
+        self.ref_time = now
         if not hasattr(self, "alarm"):
             self.alarm = False
-            self.last_hit = time.time()
+            self.last_hit = now
         self.last = {"usable": 0, "active": 0, "cluster": 0, "max_ratio": 0.0, "disturbed": False}
         self.ratio_map = None
         self.mag = None
@@ -115,19 +116,21 @@ class BOSDetector:
         self.usable = np.ones_like(self.textured) if self.p["watch_whole_view"] else self.textured
         self.phase = "noise"
 
-    def _finish_noise(self):
+    def _finish_noise(self, now):
         n = np.stack(self.noise)
         self.thr = np.maximum(n.mean(0) + self.p["k_sigma"] * n.std(0), self.p["min_thresh"])
         self.noise = []
         self.phase = "run"
-        self.ref_time = time.time()
+        self.ref_time = now
 
     # ---------------------------------------------------------------
-    def process(self, gray):
-        """Feed one grayscale frame. Returns the current status dict."""
+    def process(self, gray, now=None):
+        """Feed one grayscale frame. Returns the current status dict.
+        now: the frame time in seconds (defaults to the clock; replays pass their own)."""
         p = self.p
+        now = time.time() if now is None else now
         if self.ref is not None and gray.shape != self.ref.shape:
-            self.reset()
+            self.reset(now)
 
         if self.phase == "ref":
             f = gray.astype(np.float32)
@@ -144,10 +147,9 @@ class BOSDetector:
         if self.phase == "noise":
             self.noise.append(score)
             if len(self.noise) >= p["n_noise"]:
-                self._finish_noise()
+                self._finish_noise(now)
             return self.status()
 
-        now = time.time()
         n_usable = int(self.usable.sum())
         ratio = np.where(self.usable, score / self.thr, 0.0)
 
@@ -215,15 +217,15 @@ class BOSDetector:
             log.warning("BOS: change has not moved for %ds, so it is not gas (camera or object moved). "
                         "Re-learning the scene.", p["frozen_s"])
             self.alarm = False
-            self.reset()
+            self.reset(now)
         elif self.occl_since and now - self.occl_since > p["static_occlusion_s"]:
             log.info("BOS: something was put in view and stayed. Re-learning the scene.")
-            self.reset()  # keeps any alarm already raised
+            self.reset(now)  # keeps any alarm already raised
         elif not self.alarm and self.disturb_since and now - self.disturb_since > p["disturb_s"]:
-            self.reset()  # camera moved or lighting changed
+            self.reset(now)  # camera moved or lighting changed
         elif (not self.alarm and now - self.last_hit > p["reref_interval_s"]
               and now - self.ref_time > p["reref_interval_s"]):
-            self.reset()
+            self.reset(now)
         return self.status()
 
     def status(self):

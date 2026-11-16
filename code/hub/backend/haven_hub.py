@@ -33,6 +33,7 @@ import json
 import logging
 import math
 import os
+import queue
 import threading
 import time
 import urllib.request
@@ -177,6 +178,59 @@ load_settings()
 PRIVACY_JPEG = placeholder_jpeg("Privacy mode\nGas detection is still on")
 
 
+# ---------------------------------------------------------------------------
+# Clip recording, for tuning BOS on real scenes (bos_replay.py replays them)
+#   POST /api/record/<device>?label=lighter&seconds=60   start (max 180 s)
+#   POST /api/record/<device>/mark?event=gas_on|gas_off  mark when gas really starts/stops
+#   POST /api/record/<device>/stop                       stop early
+#   GET  /api/record/<device>                            status
+# Clips are raw JPEGs exactly as the node sent them, plus meta.jsonl (detector status and the
+# room's sensor readings per frame) and truth.json (the gas marks). They stay on the Pi.
+# ---------------------------------------------------------------------------
+CLIPS_DIR = os.path.expanduser(os.environ.get("HAVEN_CLIPS", "~/haven_clips"))
+RECORD_MAX_S = 180
+REC_QUEUE = queue.Queue(maxsize=600)
+
+
+def recorder_worker():
+    """Writes queued frames. A (rec, None, truth) item closes the clip after its frames."""
+    while True:
+        rec, jpg, meta = REC_QUEUE.get()
+        try:
+            if jpg is None:
+                rec["meta"].close()
+                with open(os.path.join(rec["dir"], "truth.json"), "w") as f:
+                    json.dump(meta, f, indent=1)
+                continue
+            with open(os.path.join(rec["dir"], f"{meta['i']:06d}.jpg"), "wb") as f:
+                f.write(jpg)
+            rec["meta"].write(json.dumps(meta) + "\n")
+        except Exception as e:
+            log.warning("recorder: %s", e)
+
+
+threading.Thread(target=recorder_worker, daemon=True, name="recorder").start()
+
+
+def finish_recording(cam, reason):
+    rec, cam.recording = cam.recording, None
+    if not rec:
+        return None
+    marks, gas, on = rec["marks"], [], None
+    for t, ev in marks:
+        if ev == "gas_on" and on is None:
+            on = t
+        elif ev == "gas_off" and on is not None:
+            gas.append([on, t])
+            on = None
+    if on is not None:
+        gas.append([on, time.time()])
+    truth = {"gas": gas, "label": rec["label"], "marks": marks, "stopped": reason}
+    REC_QUEUE.put((rec, None, truth))   # after the clip's last frame, so nothing is lost
+    log.info("%s: recording %s finished (%s): %d frames", cam.id, rec["dir"], reason, rec["n"])
+    return rec
+
+
 def set_privacy(device_id, on):
     with LOCK:
         SETTINGS["privacy"][device_id] = bool(on)
@@ -184,6 +238,8 @@ def set_privacy(device_id, on):
         cam = CAMERAS.get(device_id)
         if cam:
             cam.privacy = bool(on)
+            if on and cam.recording:
+                finish_recording(cam, "privacy mode")
     log.info("%s: privacy mode %s", device_id, "ON" if on else "off")
     return bool(on)
 
@@ -207,6 +263,7 @@ class Camera:
         self.raw_viewers = 0
         self.reref = False
         self.privacy = bool(SETTINGS["privacy"].get(device_id, False))
+        self.recording = None
         threading.Thread(target=camera_worker, args=(self,), daemon=True, name=f"cam-{device_id}").start()
 
     @property
@@ -226,7 +283,8 @@ class Camera:
                     phase=self.status["phase"], usable=self.status["usable"], textured=self.status.get("textured", 0),
                     cluster=self.status["cluster"], max_ratio=round(self.status["max_ratio"], 2),
                     disturbed=self.status["disturbed"], moving=bool(self.status.get("moving")),
-                    privacy=self.privacy)
+                    privacy=self.privacy, occluded=int(self.status.get("occluded", 0)),
+                    recording=bool(self.recording))
 
 
 def read_mjpeg(url):
@@ -273,6 +331,19 @@ def camera_worker(cam):
                 frames += 1
                 if now - fps_t0 >= 2:
                     cam.fps, frames, fps_t0 = frames / (now - fps_t0), 0, now
+                rec = cam.recording
+                if rec:
+                    if now >= rec["until"] or cam.privacy:
+                        finish_recording(cam, "privacy mode" if cam.privacy else "time up")
+                    else:
+                        meta = dict(i=rec["n"], t=now, status={k: v for k, v in cam.status.items()
+                                                               if isinstance(v, (int, float, bool, str))},
+                                    sensors=room_sensor_snapshot(cam.id))
+                        rec["n"] += 1
+                        try:
+                            REC_QUEUE.put_nowait((rec, jpg, meta))
+                        except queue.Full:
+                            log.warning("%s: recorder falling behind, frame dropped", cam.id)
                 if cam.privacy:
                     continue   # detection above still ran; nothing visual is kept or encoded
                 if cam.raw_viewers > 0:
@@ -292,6 +363,14 @@ def camera_worker(cam):
         cam.jpeg_seq += 1
         cam.raw_seq += 1
         time.sleep(2)
+
+
+def room_sensor_snapshot(device_id):
+    """Latest readings of every device in the same room as this camera (for clip metadata)."""
+    with LOCK:
+        room = DEVICES.get(device_id, {}).get("room")
+        return {dev: {k: v for k, v in d.get("metrics", {}).items()}
+                for dev, d in DEVICES.items() if room and d.get("room") == room}
 
 
 def classify(key, value):
@@ -529,6 +608,59 @@ def privacy(device_id):
             return jsonify(error='send {"on": true} or {"on": false}'), 400
         set_privacy(device_id, d["on"])
     return jsonify(device=device_id, privacy=bool(SETTINGS["privacy"].get(device_id, False)))
+
+
+def record_status(cam):
+    rec = cam.recording
+    if not rec:
+        return dict(device=cam.id, recording=False)
+    return dict(device=cam.id, recording=True, label=rec["label"], dir=rec["dir"], frames=rec["n"],
+                seconds_left=round(max(0.0, rec["until"] - time.time()), 1), marks=rec["marks"])
+
+
+@app.route("/api/record/<device_id>", methods=["GET", "POST"])
+def record(device_id):
+    cam = CAMERAS.get(device_id)
+    if not cam:
+        return jsonify(error="no camera for that device"), 404
+    if request.method == "GET":
+        return jsonify(record_status(cam))
+    if cam.privacy:
+        return jsonify(error="privacy mode is on for this camera; recording is off"), 409
+    if cam.recording:
+        return jsonify(error="already recording", **record_status(cam)), 409
+    label = "".join(c for c in request.args.get("label", "clip") if c.isalnum() or c in "-_")[:40] or "clip"
+    try:
+        seconds = min(RECORD_MAX_S, max(1.0, float(request.args.get("seconds", 60))))
+    except ValueError:
+        return jsonify(error="seconds must be a number"), 400
+    path = os.path.join(CLIPS_DIR, device_id, time.strftime("%Y%m%d_%H%M%S") + "_" + label)
+    os.makedirs(path, exist_ok=True)
+    cam.recording = dict(dir=path, label=label, until=time.time() + seconds, n=0, marks=[],
+                         meta=open(os.path.join(path, "meta.jsonl"), "w"))
+    log.info("%s: recording %s for %.0f s", device_id, path, seconds)
+    return jsonify(record_status(cam))
+
+
+@app.post("/api/record/<device_id>/mark")
+def record_mark(device_id):
+    cam = CAMERAS.get(device_id)
+    if not cam or not cam.recording:
+        return jsonify(error="not recording"), 409
+    ev = request.args.get("event")
+    if ev not in ("gas_on", "gas_off"):
+        return jsonify(error="event must be gas_on or gas_off"), 400
+    cam.recording["marks"].append([time.time(), ev])
+    return jsonify(record_status(cam))
+
+
+@app.post("/api/record/<device_id>/stop")
+def record_stop(device_id):
+    cam = CAMERAS.get(device_id)
+    if not cam or not cam.recording:
+        return jsonify(error="not recording"), 409
+    rec = finish_recording(cam, "stopped")
+    return jsonify(device=device_id, recording=False, dir=rec["dir"], frames=rec["n"])
 
 
 @app.get("/video/<device_id>.mjpg")
