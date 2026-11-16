@@ -9,6 +9,9 @@ Haven hub (Raspberry Pi 5)
   GET  /video/<device>.mjpg  the gas node's camera with the plume overlay (room page);
                              add ?raw=1 for the plain camera
   POST /api/reref/<device>   re-learn the still scene for that camera
+  POST /api/hush/<room>      dismiss: the room's speaker stays quiet for HUSH_S (DELETE = undo)
+  GET|POST /api/privacy/<device>  privacy mode: no picture anywhere, detection keeps running
+  POST /api/record/<device>  record a clip for tuning (see the recording section)
 
 Gas plume detection (BOS, bos.py): for every gas node the hub keeps the node's camera
 stream (http://<node>:81/stream) open all the time and runs the BOS detector on it. A
@@ -52,6 +55,26 @@ app = Flask(__name__, static_folder=DIST, static_url_path="")
 LOCK = threading.Lock()
 DEVICES = {}            # device_id -> dict
 STALE_S = 15            # a device silent this long is treated as offline
+
+# Hush ("dismiss" on the phone or the hub screen): the room's speaker stays quiet for HUSH_S;
+# the screens and LEDs keep showing the real level. It ends early if the level rises above
+# the level it was hushed at, or when the room clears (so the next alarm isn't pre-hushed).
+HUSH_S = 300
+HUSH = {}               # room_id -> {"until": t, "level": alarm level when hushed, "by": who}
+
+# Events (level changes, plume, hush, privacy) go to every listener, e.g. the cloud uploader.
+EVENT_LISTENERS = []
+LAST_ROOM = {}          # room_id -> (level, plume) last seen, to spot changes
+
+
+def emit_event(kind, **data):
+    ev = dict(kind=kind, time=time.time(), **data)
+    log.info("event: %s %s", kind, {k: v for k, v in data.items() if k != "state"})
+    for fn in EVENT_LISTENERS:
+        try:
+            fn(ev)
+        except Exception as e:  # a listener must never break the hub
+            log.warning("event listener failed: %s", e)
 
 ROOMS = [
     ("main_bedroom", "Main bedroom"),
@@ -240,7 +263,7 @@ def set_privacy(device_id, on):
             cam.privacy = bool(on)
             if on and cam.recording:
                 finish_recording(cam, "privacy mode")
-    log.info("%s: privacy mode %s", device_id, "ON" if on else "off")
+    emit_event("privacy", device=device_id, on=bool(on))
     return bool(on)
 
 
@@ -510,6 +533,15 @@ def room_state(room_id, now):
     state["fill"] = fill
     state["worst_metric"] = worst_metric
     state["co_exposure"] = round(co_exposure, 3)   # 1.0 = sustained-CO GET OUT
+    hush = HUSH.get(room_id)
+    if hush:
+        if now >= hush["until"] or state["alarm"] == 0 or state["alarm"] > hush["level"]:
+            HUSH.pop(room_id, None)
+            why = "time up" if now >= hush["until"] else ("room clear" if state["alarm"] == 0 else "level rose")
+            emit_event("hush_end", room=room_id, reason=why)
+        else:
+            state["hush_s"] = int(hush["until"] - now)
+    state.setdefault("hush_s", 0)
     return state
 
 
@@ -561,8 +593,54 @@ def ingest():
         if d.get("stream"):
             cam = CAMERAS.get(dev_id) or CAMERAS.setdefault(dev_id, Camera(dev_id))
             cam.url = d["stream"]
-        alarm = room_state(room, now)["alarm"]
-    return jsonify(alarm=alarm)
+        rs = room_state(room, now)
+        track_room(rs)
+    return jsonify(alarm=rs["alarm"], hush_s=rs["hush_s"])
+
+
+def track_room(rs):
+    """Emit an event when a room's level or plume state changes (caller holds LOCK)."""
+    prev = LAST_ROOM.get(rs["id"])
+    cur = (rs["level"], bool(rs["plume"]))
+    LAST_ROOM[rs["id"]] = cur
+    if prev is None or prev == cur:
+        return
+    if prev[0] != cur[0]:
+        emit_event("level", room=rs["id"], room_name=rs["name"], level=rs["level"], previous=prev[0],
+                   alarm=rs["alarm"], worst=rs.get("worst_metric"), confirmed_by=rs.get("confirmed_by"))
+    if prev[1] != cur[1]:
+        emit_event("plume" if cur[1] else "plume_clear", room=rs["id"], room_name=rs["name"])
+
+
+def hush_room(room_id, by="hub screen"):
+    """Silence the room's speaker for HUSH_S. Returns (ok, message)."""
+    with LOCK:
+        rs = room_state(room_id, time.time())
+        if rs["alarm"] == 0:
+            return False, "nothing to hush: the room is not alarming"
+        HUSH[room_id] = dict(until=time.time() + HUSH_S, level=rs["alarm"], by=by)
+    emit_event("hush", room=room_id, level=rs["level"], seconds=HUSH_S, by=by)
+    return True, f"hushed for {HUSH_S // 60} min"
+
+
+def unhush_room(room_id, by="hub screen"):
+    with LOCK:
+        had = HUSH.pop(room_id, None)
+    if had:
+        emit_event("hush_end", room=room_id, reason=f"cancelled by {by}")
+    return bool(had)
+
+
+@app.route("/api/hush/<room_id>", methods=["POST", "DELETE"])
+def hush(room_id):
+    """POST: dismiss the room's alarm sound for HUSH_S. DELETE: sound again now."""
+    if room_id not in ROOM_NAMES and not any(d.get("room") == room_id for d in DEVICES.values()):
+        return jsonify(error="unknown room"), 404
+    if request.method == "DELETE":
+        return jsonify(room=room_id, hushed=False, cancelled=unhush_room(room_id))
+    ok, msg = hush_room(room_id, by=(request.get_json(silent=True) or {}).get("by", "hub screen"))
+    return (jsonify(room=room_id, hushed=True, seconds=HUSH_S, message=msg) if ok
+            else (jsonify(room=room_id, hushed=False, error=msg), 409))
 
 
 @app.get("/api/state")
@@ -572,6 +650,9 @@ def state():
         rooms = [room_state(rid, now) for rid, _ in ROOMS]
         known = {rid for rid, _ in ROOMS}
         rooms += [room_state(r, now) for r in {d.get("room") for d in DEVICES.values()} - known]
+        for r in rooms:
+            if r["level"] != "no_device":
+                track_room(r)    # also catches a room going offline (no posts to notice it)
     return jsonify(overall=overall_state(rooms), rooms=rooms, time=now)
 
 

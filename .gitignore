@@ -5,3 +5,4 @@ node_modules/
 haven_clips/
 *.mp4
 code/arduino/tests/bos_node_host
+code/arduino/audio_src/preview/

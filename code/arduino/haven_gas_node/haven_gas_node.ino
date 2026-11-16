@@ -19,7 +19,8 @@
 //
 // Data flow
 //   Every 2 s the node POSTs readings to the hub. The hub replies with
-//   {"alarm": 0|1|2} for this room (0 clear, 1 attention, 2 danger).
+//   {"alarm": 0|1|2, "hush_s": N} for this room (0 clear, 1 attention, 2 danger;
+//   hush_s > 0 = someone dismissed the alarm: stay quiet that long, LED still on).
 //   Danger needs both a plume on camera and CO or CH4 at attention or worse; either
 //   alone is attention. Exception: sustained CO (exposure score, see CO_DOSE_*) is
 //   danger on its own. The node applies the same rules locally. Output level =
@@ -33,6 +34,7 @@
 // Library: DFRobot_MultiGasSensor (Library Manager)
 //
 // Bench endpoints (port 80):  /status   /alarm?level=0|1|2 (30 s)   /reref (fallback only)
+//                             /song?name=attention|getout (plays it once)
 // =====================================================================
 
 #include <Arduino.h>
@@ -47,6 +49,7 @@
 #include "img_converters.h"
 #include "DFRobot_MultiGasSensor.h"
 #include "bos_node.h"          // the node's own plume detector (fallback)
+#include "canary_audio.h"      // the alarm sounds (generated)
 
 // ---------------- CONFIG: edit these ----------------
 const char* WIFI_SSID = "HavenHub";                          // the Pi's own hotspot (pi/setup.sh)
@@ -112,8 +115,12 @@ const int      JPEG_QUALITY     = 92;    // high: JPEG blocking noise eats into 
 // Sound
 const int   SAMPLE_RATE = 16000;
 const int   CHUNK_MS    = 50;
-const float TONE_HZ     = 3000.0f;   // 150 full cycles per 50 ms chunk, so no clicks
-const float AMPLITUDE   = 9000.0f;   // of 32767; raise carefully for a small speaker
+// Alarm sounds: real canary song (canary_audio.h, made by make_canary_audio.py from
+// xeno-canto XC347441 by Tero Linjama, CC BY-NC-SA 4.0).
+//   Attention: a short song, once, when the room enters Attention.
+//   GET OUT:   a loud canary song on repeat until the danger clears or someone hushes it.
+const float ATTENTION_VOLUME = 0.5f;  // 0..1 of full scale
+const float GETOUT_VOLUME    = 1.0f;  // full scale; lower it if the XIAO browns out (resets) when it plays
 // ----------------------------------------------------
 
 DFRobot_GAS_I2C gas(&Wire, 0x74);
@@ -155,8 +162,13 @@ volatile uint32_t viewSeq = 0;
 
 // Audio buffers: stereo interleaved, same sample on both channels
 const int FRAMES = SAMPLE_RATE * CHUNK_MS / 1000;  // 800 frames
-int16_t toneBuf[FRAMES * 2];
-int16_t silenceBuf[FRAMES * 2];
+int16_t chunkBuf[FRAMES * 2];
+
+// Hush (dismiss from the phone or the hub screen): the hub says how long to stay quiet.
+// The LED keeps showing the level. A level higher than when the hush started cancels it.
+volatile uint32_t hushUntil = 0;
+volatile int hushLevel = 0;
+volatile int songRequest = -1;        // bench test: /song?name=attention|getout plays it once
 
 httpd_handle_t ctrlServer = NULL;
 httpd_handle_t streamServer = NULL;
@@ -205,14 +217,7 @@ void setLed(int level, bool blinkOff) {
 }
 
 // ============================== AUDIO ==============================
-void buildAudio() {
-  for (int i = 0; i < FRAMES; i++) {
-    int16_t v = (int16_t)(sinf(2.0f * PI * TONE_HZ * i / SAMPLE_RATE) * AMPLITUDE);
-    toneBuf[2 * i] = v;
-    toneBuf[2 * i + 1] = v;
-  }
-  memset(silenceBuf, 0, sizeof silenceBuf);
-}
+static_assert(CANARY_RATE == SAMPLE_RATE, "canary_audio.h must be made at SAMPLE_RATE");
 
 void ampEnable(bool on) {
   if (PIN_AMP_SD < 0) return;
@@ -220,39 +225,71 @@ void ampEnable(bool on) {
   else { pinMode(PIN_AMP_SD, OUTPUT); digitalWrite(PIN_AMP_SD, LOW); }
 }
 
-// Runs forever. Writes a 50 ms chunk (tone or silence) every cycle, so the
-// I2S DMA never repeats a stale buffer and the pattern timing stays exact.
+struct Player {
+  const int16_t* clip = nullptr;
+  uint32_t len = 0, pos = 0;
+  bool loop = false;
+  float vol = 0;
+  void play(const int16_t* c, uint32_t n, bool l, float v) { clip = c; len = n; pos = 0; loop = l; vol = v; }
+  void stop() { clip = nullptr; }
+  bool playing() const { return clip != nullptr; }
+  // Fill one 50 ms stereo chunk (same sample on both channels)
+  void fill(int16_t* buf, bool mute) {
+    for (int i = 0; i < FRAMES; i++) {
+      int16_t v = 0;
+      if (clip) {
+        if (!mute) v = (int16_t)(clip[pos] * vol);
+        if (++pos >= len) {
+          if (loop) pos = 0;
+          else clip = nullptr;
+        }
+      }
+      buf[2 * i] = buf[2 * i + 1] = v;
+    }
+  }
+};
+Player player;
+
+bool hushed(int lvl) {
+  uint32_t until = hushUntil;
+  if (until == 0) return false;
+  if ((int32_t)(until - millis()) <= 0 || lvl > hushLevel) {   // over, or it got worse
+    hushUntil = 0;
+    return false;
+  }
+  return true;
+}
+
+// Runs forever. Writes a 50 ms chunk every cycle, so the I2S DMA never repeats a stale
+// buffer and timing stays exact.
 void alarmTask(void*) {
   int lastLevel = -1;
-  uint32_t slot = 0, tick = 0;
-  int chirpSlots = 0;
+  uint32_t tick = 0;
   for (;;) {
     int lvl = currentLevel();
     if (lvl != lastLevel) {
-      ampEnable(lvl > 0);
-      slot = 0;
-      if (lvl == 1) chirpSlots = 2;          // one 100 ms chirp on entering attention
+      if (lvl == 2) player.play(CANARY_GETOUT, CANARY_GETOUT_LEN, true, GETOUT_VOLUME);
+      else if (lvl == 1 && lastLevel < 1) player.play(CANARY_ATTENTION, CANARY_ATTENTION_LEN, false, ATTENTION_VOLUME);
+      else if (lvl < lastLevel) player.stop();       // calmer now: stop the louder song
       lastLevel = lvl;
     }
+    int req = songRequest;
+    if (req >= 0) {
+      songRequest = -1;
+      if (req == 2) player.play(CANARY_GETOUT, CANARY_GETOUT_LEN, false, GETOUT_VOLUME);
+      else player.play(CANARY_ATTENTION, CANARY_ATTENTION_LEN, false, ATTENTION_VOLUME);
+    }
+    bool mute = hushed(lvl) && req < 0;
     // Fallback: green blinks off for 100 ms every 2 s, so you can see the node is on its own
     setLed(lvl, localMode && (tick % 40) < 2);
+    ampEnable(player.playing() && !mute);
 
-    bool on = false;
-    if (lvl == 2) {
-      // 4 beeps (100 ms on, 100 ms off), then 1.5 s pause; repeats
-      uint32_t s = slot % 46;
-      on = (s < 16) && ((s % 4) < 2);
-    } else if (chirpSlots > 0) {
-      on = true;
-      chirpSlots--;
-    }
-
+    player.fill(chunkBuf, mute);
     if (i2sOk) {
-      i2s.write((uint8_t*)(on ? toneBuf : silenceBuf), sizeof(toneBuf));
+      i2s.write((uint8_t*)chunkBuf, sizeof(chunkBuf));
     } else {
       vTaskDelay(pdMS_TO_TICKS(CHUNK_MS));
     }
-    slot++;
     tick++;
   }
 }
@@ -394,6 +431,19 @@ static esp_err_t alarmHandler(httpd_req_t* req) {
   return httpd_resp_sendstr(req, "ok");
 }
 
+// Bench test: GET /song?name=attention|getout plays that sound once
+static esp_err_t songHandler(httpd_req_t* req) {
+  char q[40], v[16] = "";
+  if (httpd_req_get_url_query_str(req, q, sizeof q) == ESP_OK) httpd_query_key_value(q, "name", v, sizeof v);
+  httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+  if (strcmp(v, "attention") && strcmp(v, "getout")) {
+    httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "use /song?name=attention or /song?name=getout");
+    return ESP_FAIL;
+  }
+  songRequest = strcmp(v, "getout") == 0 ? 2 : 1;
+  return httpd_resp_sendstr(req, "ok");
+}
+
 // Re-learn the still scene (fallback detection; the hub has its own re-learn)
 static esp_err_t rerefHandler(httpd_req_t* req) {
   rerefRequested = true;
@@ -411,6 +461,7 @@ void startServers() {
     u.uri = "/status"; u.handler = statusHandler; httpd_register_uri_handler(ctrlServer, &u);
     u.uri = "/alarm";  u.handler = alarmHandler;  httpd_register_uri_handler(ctrlServer, &u);
     u.uri = "/reref";  u.handler = rerefHandler;  httpd_register_uri_handler(ctrlServer, &u);
+    u.uri = "/song";   u.handler = songHandler;   httpd_register_uri_handler(ctrlServer, &u);
   }
   if (!cameraOk) return;
   cfg.server_port = 81;
@@ -618,6 +669,17 @@ void postToHub() {
         }
       }
     }
+    int h = resp.indexOf("\"hush_s\"");
+    if (h >= 0) {
+      int colon = resp.indexOf(':', h);
+      long secs = colon >= 0 ? resp.substring(colon + 1).toInt() : 0;
+      if (secs > 0) {
+        hushLevel = max((int)hubLevel, currentLevel());
+        hushUntil = (millis() + secs * 1000UL) | 1;
+      } else {
+        hushUntil = 0;                    // hub cancelled or the hush ran out
+      }
+    }
   }
   hubPostResult(code);
   http.end();
@@ -659,7 +721,6 @@ void setup() {
   Wire.begin(PIN_SDA, PIN_SCL);
 
   // Audio
-  buildAudio();
   i2s.setPins(PIN_BCLK, PIN_LRC, PIN_DIN);
   i2sOk = i2s.begin(I2S_MODE_STD, SAMPLE_RATE, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO);
   Serial.printf("[I2S] %s\n", i2sOk ? "ready" : "init failed");
