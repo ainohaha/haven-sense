@@ -1,0 +1,134 @@
+-- Haven cloud schema for Supabase (Postgres). Run once in the Supabase SQL editor.
+-- The Pi (cloud.py, service key) writes; signed-in members of a home read their home's
+-- data and can send it commands (hush, unhush, privacy, reref). See README.md.
+
+create extension if not exists pgcrypto;
+
+create table if not exists public.homes (
+  id uuid primary key default gen_random_uuid(),
+  name text not null,
+  created_at timestamptz not null default now()
+);
+
+create table if not exists public.home_members (
+  home_id uuid not null references public.homes on delete cascade,
+  user_id uuid not null references auth.users on delete cascade,
+  role text not null default 'member',
+  primary key (home_id, user_id)
+);
+
+-- every device's readings, about one row per device every 10 s (READINGS_EVERY_S)
+create table if not exists public.readings (
+  id bigserial primary key,
+  home_id uuid not null references public.homes on delete cascade,
+  device_id text not null,
+  room_id text,
+  ts timestamptz not null,
+  metrics jsonb not null                  -- co, ch4_ratio, co2, voc, nox, pm25, temp, rh, co_exposure, ...
+);
+create index if not exists readings_home_device_ts on public.readings (home_id, device_id, ts desc);
+
+-- latest dashboard state per room (the hub's /api/state room JSON), replaced every 2 s
+create table if not exists public.room_state (
+  home_id uuid not null references public.homes on delete cascade,
+  room_id text not null,
+  updated_at timestamptz not null,
+  state jsonb not null,
+  primary key (home_id, room_id)
+);
+
+-- latest overall verdict and device list (the hub's /api/state overall + /api/devices)
+create table if not exists public.hub_state (
+  home_id uuid primary key references public.homes on delete cascade,
+  updated_at timestamptz not null,
+  overall jsonb not null,
+  devices jsonb not null
+);
+
+-- level changes, plume start/clear, hush, privacy; the notify function alerts phones from these
+create table if not exists public.events (
+  id bigserial primary key,
+  home_id uuid not null references public.homes on delete cascade,
+  ts timestamptz not null,
+  kind text not null,
+  room_id text,
+  data jsonb not null default '{}'
+);
+create index if not exists events_home_ts on public.events (home_id, ts desc);
+
+-- phone -> hub requests; the Pi polls pending ones every 2 s and refuses any older than 2 min
+create table if not exists public.commands (
+  id bigserial primary key,
+  home_id uuid not null references public.homes on delete cascade,
+  created_at timestamptz not null default now(),
+  created_by uuid default auth.uid() references auth.users,
+  kind text not null check (kind in ('hush', 'unhush', 'privacy', 'reref')),
+  target text not null,                  -- room id (hush/unhush) or device id (privacy/reref)
+  args jsonb not null default '{}',      -- privacy: {"on": true|false}
+  status text not null default 'pending' check (status in ('pending', 'done', 'failed')),
+  result jsonb,
+  done_at timestamptz
+);
+create index if not exists commands_pending on public.commands (home_id, status, id);
+
+-- Web Push subscriptions of members' phones
+create table if not exists public.push_subscriptions (
+  id bigserial primary key,
+  home_id uuid not null references public.homes on delete cascade,
+  user_id uuid not null default auth.uid() references auth.users on delete cascade,
+  endpoint text not null unique,
+  p256dh text not null,
+  auth text not null,
+  created_at timestamptz not null default now()
+);
+
+-- ---------------------------------------------------------------- access rules
+create or replace function public.is_member(h uuid) returns boolean
+  language sql stable security definer set search_path = public as
+$$ select exists (select 1 from public.home_members where home_id = h and user_id = auth.uid()) $$;
+
+alter table public.homes enable row level security;
+alter table public.home_members enable row level security;
+alter table public.readings enable row level security;
+alter table public.room_state enable row level security;
+alter table public.hub_state enable row level security;
+alter table public.events enable row level security;
+alter table public.commands enable row level security;
+alter table public.push_subscriptions enable row level security;
+
+drop policy if exists "members read" on public.homes;
+create policy "members read" on public.homes for select using (public.is_member(id));
+drop policy if exists "own memberships" on public.home_members;
+create policy "own memberships" on public.home_members for select using (user_id = auth.uid());
+
+drop policy if exists "members read" on public.readings;
+create policy "members read" on public.readings for select using (public.is_member(home_id));
+drop policy if exists "members read" on public.room_state;
+create policy "members read" on public.room_state for select using (public.is_member(home_id));
+drop policy if exists "members read" on public.hub_state;
+create policy "members read" on public.hub_state for select using (public.is_member(home_id));
+drop policy if exists "members read" on public.events;
+create policy "members read" on public.events for select using (public.is_member(home_id));
+
+drop policy if exists "members read" on public.commands;
+create policy "members read" on public.commands for select using (public.is_member(home_id));
+drop policy if exists "members send" on public.commands;
+create policy "members send" on public.commands for insert
+  with check (public.is_member(home_id) and created_by = auth.uid() and status = 'pending'
+              and result is null and done_at is null);
+
+drop policy if exists "own subscriptions" on public.push_subscriptions;
+create policy "own subscriptions" on public.push_subscriptions for all
+  using (user_id = auth.uid()) with check (user_id = auth.uid() and public.is_member(home_id));
+
+-- Live updates for the phone app
+do $$ begin
+  begin alter publication supabase_realtime add table public.room_state; exception when duplicate_object then null; end;
+  begin alter publication supabase_realtime add table public.hub_state; exception when duplicate_object then null; end;
+  begin alter publication supabase_realtime add table public.events; exception when duplicate_object then null; end;
+  begin alter publication supabase_realtime add table public.commands; exception when duplicate_object then null; end;
+end $$;
+
+-- Optional: keep 90 days of readings (needs the pg_cron extension: Database > Extensions)
+-- select cron.schedule('haven-trim-readings', '17 3 * * *',
+--   $$ delete from public.readings where ts < now() - interval '90 days' $$);

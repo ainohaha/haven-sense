@@ -13,11 +13,16 @@
 # Run on the Pi:  bash ~/haven_hub/pi/setup.sh
 # Change the network with:  HAVEN_SSID=... HAVEN_PASS=... bash pi/setup.sh
 # (then update WIFI_SSID / WIFI_PASS in haven_gas_node.ino and haven_aqi_unit.ino to match)
+# Internet for the cloud link (USB Wi-Fi adapter = wlan1; HavenHub stays on wlan0):
+#   HAVEN_UPLINK_SSID="your wifi" HAVEN_UPLINK_PASS="password" bash pi/setup.sh
+# Then add ~/.haven/cloud.env (see code/cloud/README.md).
 
 set -euo pipefail
 HUB_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 SSID="${HAVEN_SSID:-HavenHub}"
 PASS="${HAVEN_PASS:-havenhub123}"
+UPLINK_SSID="${HAVEN_UPLINK_SSID:-}"
+UPLINK_PASS="${HAVEN_UPLINK_PASS:-}"
 
 VENV="$HOME/haven"
 
@@ -76,6 +81,19 @@ sudo nmcli connection add type wifi ifname wlan0 con-name "$SSID" autoconnect ye
   wifi-sec.key-mgmt wpa-psk wifi-sec.proto rsn wifi-sec.pairwise ccmp wifi-sec.group ccmp \
   wifi-sec.pmf disable wifi-sec.psk "$PASS" connection.autoconnect-priority 100   # pmf off: Macs/iPhones loop on the password otherwise
 sudo nmcli connection up "$SSID"
+
+if [ -n "$UPLINK_SSID" ]; then
+  echo "== Internet via the USB Wi-Fi adapter (wlan1): \"$UPLINK_SSID\""
+  if ip link show wlan1 >/dev/null 2>&1; then
+    sudo nmcli connection delete haven-uplink >/dev/null 2>&1 || true
+    sudo nmcli connection add type wifi ifname wlan1 con-name haven-uplink autoconnect yes ssid "$UPLINK_SSID" \
+      wifi-sec.key-mgmt wpa-psk wifi-sec.psk "$UPLINK_PASS" ipv4.route-metric 50
+    sudo nmcli connection up haven-uplink || echo "   Could not join $UPLINK_SSID yet; it retries on its own."
+  else
+    echo "   No wlan1 found: plug in the USB Wi-Fi adapter and run this again."
+  fi
+fi
+mkdir -p ~/.haven && chmod 700 ~/.haven
 
 echo
 echo "Done. Hotspot \"$SSID\" (password $PASS) is up; the hub runs at http://10.42.0.1:5000"

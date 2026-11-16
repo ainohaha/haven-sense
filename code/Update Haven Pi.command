@@ -13,12 +13,12 @@ if ! nc -z -G 3 10.42.0.1 22 2>/dev/null; then
 fi
 
 echo "1/3 Copying the hub and dashboard (type the Pi password if asked)..."
-COPYFILE_DISABLE=1 tar --no-mac-metadata -czf - backend/haven_hub.py backend/bos.py dist \
+COPYFILE_DISABLE=1 tar --no-mac-metadata -czf - backend/haven_hub.py backend/bos.py backend/cloud.py dist \
   | ssh "${SSHOPT[@]}" "$PI" 'cd ~/haven_hub && rm -rf dist && tar xzf - 2>/dev/null; ls dist/index.html >/dev/null' \
   || { echo "Copy FAILED (see the message above)."; done_wait 1; }
 
 echo "2/3 Checking the Pi has the new version..."
-if ssh "${SSHOPT[@]}" "$PI" 'grep -q watch_whole_view ~/haven_hub/backend/bos.py && grep -q raw_viewers ~/haven_hub/backend/haven_hub.py && grep -q CO_DOSE_POINTS ~/haven_hub/backend/haven_hub.py'; then
+if ssh "${SSHOPT[@]}" "$PI" 'grep -q watch_whole_view ~/haven_hub/backend/bos.py && grep -q raw_viewers ~/haven_hub/backend/haven_hub.py && grep -q CO_DOSE_POINTS ~/haven_hub/backend/haven_hub.py && grep -q hush_room ~/haven_hub/backend/haven_hub.py && test -f ~/haven_hub/backend/cloud.py'; then
   echo "    OK: new version is on the Pi"
 else
   echo "    The files didn't land. Paste this window to Claude."; done_wait 1

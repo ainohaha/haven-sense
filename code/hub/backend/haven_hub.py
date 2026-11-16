@@ -619,7 +619,7 @@ def hush_room(room_id, by="hub screen"):
         if rs["alarm"] == 0:
             return False, "nothing to hush: the room is not alarming"
         HUSH[room_id] = dict(until=time.time() + HUSH_S, level=rs["alarm"], by=by)
-    emit_event("hush", room=room_id, level=rs["level"], seconds=HUSH_S, by=by)
+    emit_event("hush", room=room_id, room_name=rs["name"], level=rs["level"], seconds=HUSH_S, by=by)
     return True, f"hushed for {HUSH_S // 60} min"
 
 
@@ -643,17 +643,56 @@ def hush(room_id):
             else (jsonify(room=room_id, hushed=False, error=msg), 409))
 
 
+def build_state(now):
+    """Everything the dashboard home screen needs (caller holds LOCK)."""
+    rooms = [room_state(rid, now) for rid, _ in ROOMS]
+    known = {rid for rid, _ in ROOMS}
+    rooms += [room_state(r, now) for r in {d.get("room") for d in DEVICES.values()} - known]
+    for r in rooms:
+        if r["level"] != "no_device":
+            track_room(r)    # also catches a room going offline (no posts to notice it)
+    return dict(overall=overall_state(rooms), rooms=rooms, time=now)
+
+
+def build_devices(now):
+    """Raw per-device data (caller holds LOCK)."""
+    return {k: {**{kk: vv for kk, vv in v.items() if kk != "ema"}, "age_s": round(now - v.get("last_seen", 0), 1),
+                "camera": CAMERAS[k].summary() if k in CAMERAS else None}
+            for k, v in DEVICES.items()}
+
+
+def snapshot():
+    """(state, devices) for the cloud uploader: the same JSON the dashboard gets."""
+    now = time.time()
+    with LOCK:
+        return build_state(now), build_devices(now)
+
+
+def apply_command(kind, target, args, by="phone"):
+    """Run a command from the cloud (the phone). Returns (ok, result)."""
+    if kind == "hush":
+        ok, msg = hush_room(target, by=by)
+        return ok, {"message": msg}
+    if kind == "unhush":
+        return True, {"cancelled": unhush_room(target, by=by)}
+    if kind == "privacy":
+        if "on" not in args:
+            return False, {"error": "args.on missing"}
+        return True, {"privacy": set_privacy(target, args["on"])}
+    if kind == "reref":
+        cam = CAMERAS.get(target)
+        if not cam:
+            return False, {"error": "no camera for that device"}
+        cam.reref = True
+        return True, {}
+    return False, {"error": f"unknown command {kind}"}
+
+
 @app.get("/api/state")
 def state():
     now = time.time()
     with LOCK:
-        rooms = [room_state(rid, now) for rid, _ in ROOMS]
-        known = {rid for rid, _ in ROOMS}
-        rooms += [room_state(r, now) for r in {d.get("room") for d in DEVICES.values()} - known]
-        for r in rooms:
-            if r["level"] != "no_device":
-                track_room(r)    # also catches a room going offline (no posts to notice it)
-    return jsonify(overall=overall_state(rooms), rooms=rooms, time=now)
+        return jsonify(build_state(now))
 
 
 @app.get("/api/room/<room_id>")
@@ -666,9 +705,7 @@ def room(room_id):
 def devices():
     now = time.time()
     with LOCK:
-        return jsonify({k: {**v, "age_s": round(now - v.get("last_seen", 0), 1),
-                            "camera": CAMERAS[k].summary() if k in CAMERAS else None}
-                        for k, v in DEVICES.items()})
+        return jsonify(build_devices(now))
 
 
 @app.post("/api/reref/<device_id>")
@@ -794,5 +831,7 @@ def dashboard():
 
 
 if __name__ == "__main__":
+    import cloud   # Supabase uploader: off unless ~/.haven/cloud.env exists (see code/cloud/README.md)
+    cloud.start(snapshot, apply_command, EVENT_LISTENERS)
     # HAVEN_PORT lets you test on a Mac, where port 5000 belongs to AirPlay Receiver
     app.run(host="0.0.0.0", port=int(os.environ.get("HAVEN_PORT", 5000)), threaded=True)
