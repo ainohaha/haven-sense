@@ -21,7 +21,13 @@ BRANCH=mac-dashboard-files
 GH=https://github.com/ainohaha/haven-sense
 
 done_wait() { echo; read -r -p "Press Enter to close this window" _ || true; exit "${1:-0}"; }
-fail() { echo; echo "STOPPED: $*"; echo "Your Mac folders are backed up (see above), nothing was pushed."; done_wait 1; }
+BK=""
+fail() {
+  echo; echo "STOPPED: $*"
+  if [ -n "$BK" ]; then echo "Nothing was pushed. Your Mac folders were backed up first: $BK"
+  else echo "Nothing was changed or pushed."; fi
+  done_wait 1
+}
 step() { echo; echo "== $*"; }
 trap 'fail "a command failed (see the lines above)"' ERR
 
