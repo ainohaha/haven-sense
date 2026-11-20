@@ -6,3 +6,6 @@ haven_clips/
 *.mp4
 code/arduino/tests/bos_node_host
 code/arduino/audio_src/preview/
+code/hub/.env*
+code/hub/dist-phone/
+code/cloud/supabase/.temp/

@@ -174,15 +174,14 @@ Why: the old detector could never see a lighter or spray demo. A hand or aerosol
 
 **Update, later on 2026-11-11:** the user reported that everything is working, i.e. items 1-5 above were resolved on the hardware. The code is now in GitHub (`ainohaha/haven-sense`).
 
-## 4b. Next steps (as of 2026-11-16)
+## 4b. Next steps (as of 2026-11-20)
 
 Nothing from 2026-11-16 is on the hardware yet.
 
-1. **Push the dashboard build files** from `~/Documents/haven_hub` to the repo: index.html, src/main.tsx, vite.config.*, tsconfig*, the lockfile and public/assets. The new screens were checked with a stand-in build setup and screenshots, not the real one.
-2. **Update the Mac copy.** Copy into `~/Documents/haven_hub`: `backend/haven_hub.py`, `bos.py`, `cloud.py`, `scenes.py`, `bos_replay.py`, `test_bos.py`, `fake_devices.py`, plus `src/` and `public/`. Then run `pnpm install` (it adds @supabase/supabase-js) and `pnpm build`. Then run `Update Haven Pi.command`, which now also copies cloud.py.
-3. **Flash the gas node** from the `haven_gas_node/` folder, which holds three files. Then try `/song?name=getout` and a hush.
-4. **Record real clips** and tune: lighter, aerosol, a person walking, a hand wave without gas, a still scene for 60 s, and lights switching. Use `/api/record`, then `bos_replay.py`. The methane column in each clip's `meta.jsonl` shows whether the SEN0565 reacts to butane. GET OUT for a lighter needs that.
-5. **Cloud.** Create the Supabase project, plug in the USB Wi-Fi adapter, add `cloud.env`, deploy `notify`, set up the webhook, and host the phone build. See `code/cloud/README.md` and `code/hub/README.md`. The cloud parts were tested against a mock Supabase and a local Postgres, not a live project.
+1. **Sync the Mac and push the dashboard build files: one script.** First time only, run `git clone https://github.com/ainohaha/haven-sense.git ~/Documents/haven-sense`. Then double-click `code/mac/sync_dashboard.command`. It backs up the Mac folders, copies the newest hub, dashboard and sketches onto the Mac, and builds the dashboard. It then pushes the build files only the Mac has to the branch `mac-dashboard-files` and opens the pull request page. Afterwards, run `Update Haven Pi.command`, which the script puts on the Desktop.
+2. **Flash the gas node** from `~/Documents/Arduino/haven_gas_node/`, which the sync script fills with three files, which holds three files. Then try `/song?name=getout` and a hush.
+3. **Record real clips** and tune: lighter, aerosol, a person walking, a hand wave without gas, a still scene for 60 s, and lights switching. Use `/api/record`, then `bos_replay.py`. The methane column in each clip's `meta.jsonl` shows whether the SEN0565 reacts to butane. GET OUT for a lighter needs that.
+4. **Cloud: one script.** Double-click `code/cloud/setup_cloud.command`. It creates the Supabase project on your account and does everything else it can. It then lists what is left for you: putting the phone app online, setting the Site URL, and the USB Wi-Fi adapter. The cloud parts were tested against a mock Supabase, a local Postgres and stand-in CLI responses, not a live project.
 
 ## 5. History (short)
 
