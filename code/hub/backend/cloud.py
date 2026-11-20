@@ -70,9 +70,12 @@ class Rest:
 
     def call(self, method, path, body=None, prefer="return=minimal"):
         data = None if body is None else json.dumps(body, default=str).encode()
-        req = urllib.request.Request(self.base + path, data=data, method=method, headers={
-            "apikey": self.key, "Authorization": f"Bearer {self.key}",
-            "Content-Type": "application/json", "Prefer": prefer})
+        headers = {"apikey": self.key, "Content-Type": "application/json", "Prefer": prefer}
+        if self.key.startswith("eyJ"):
+            # legacy service_role key (a JWT) also goes in Authorization; the newer
+            # sb_secret_... keys are not JWTs and only belong in the apikey header
+            headers["Authorization"] = f"Bearer {self.key}"
+        req = urllib.request.Request(self.base + path, data=data, method=method, headers=headers)
         with urllib.request.urlopen(req, timeout=self.timeout) as r:
             raw = r.read()
             return json.loads(raw) if raw else None

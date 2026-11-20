@@ -1,0 +1,25 @@
+-- Sends every new row in public.events to the notify Edge Function (phone alerts).
+-- setup_cloud.command fills in the function URL and a fresh secret and runs it; the filled-in
+-- copy is never saved in the repo. Safe to run again (replaces the trigger).
+create extension if not exists pg_net;
+
+create schema if not exists haven_private;
+revoke all on schema haven_private from public;
+
+create or replace function haven_private.notify_event() returns trigger
+  language plpgsql security definer set search_path = public as
+$$
+begin
+  perform net.http_post(
+    url := '__FUNCTION_URL__',
+    body := jsonb_build_object('type', 'INSERT', 'table', 'events', 'schema', 'public', 'record', to_jsonb(new)),
+    headers := jsonb_build_object('Content-Type', 'application/json', 'x-webhook-secret', '__WEBHOOK_SECRET__'),
+    timeout_milliseconds := 5000
+  );
+  return new;
+end
+$$;
+
+drop trigger if exists haven_notify on public.events;
+create trigger haven_notify after insert on public.events
+  for each row execute function haven_private.notify_event();

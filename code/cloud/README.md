@@ -19,7 +19,32 @@ gas node / bird ──► Pi hub ──(outgoing HTTPS only)──► Supabase �
 |---|---|
 | Database tables and access rules | `schema.sql` |
 | Pi side: uploads data, runs phone commands | `../hub/backend/cloud.py` (started by `haven_hub.py`) |
-| Phone alerts | `functions/notify/index.ts` (Supabase Edge Function) |
+| Phone alerts | `supabase/functions/notify/index.ts` (Supabase Edge Function) and `webhook.sql.template` (the trigger that calls it) |
+| One-step setup from the Mac | `setup_cloud.command` |
+
+## Fastest way: one script on the Mac
+
+Double-click `code/cloud/setup_cloud.command` in your clone of the repo, or run it in Terminal. It needs Node.js.
+
+It asks three things: a region, your email, and anyone else to invite. It does the rest itself:
+
+- signs you in to Supabase in the browser
+- creates the project
+- loads `schema.sql`
+- creates your home and invites your email
+- makes the alert keys, deploys `notify` and adds the trigger that calls it
+- writes the Pi's `cloud.env` and copies it over if the Mac is on HavenHub
+- builds the phone app, if the dashboard build files are in `code/hub`
+
+All secrets stay in `~/.haven-cloud` on the Mac. Running it again is safe: it reuses the same project, home and keys.
+
+Three things still need your hands afterwards, and the script lists them at the end:
+
+1. Put `code/hub/dist-phone` online, for example by dragging it onto Netlify Drop.
+2. Set that address as the **Site URL** under Authentication > URL Configuration.
+3. Plug the USB Wi-Fi adapter into the Pi.
+
+The steps below are the same setup by hand, for reference.
 
 ## 1. Create the project
 
@@ -27,12 +52,11 @@ gas node / bird ──► Pi hub ──(outgoing HTTPS only)──► Supabase �
 2. Open the **SQL editor**, paste in `schema.sql` and run it.
 3. Go to **Authentication > Providers** and make sure Email is on. Magic links work well for a phone.
 4. Create your user. Either sign in once from the phone app, or use **Authentication > Users > Add user**.
-5. Create your home and add yourself as a member, in the SQL editor:
+5. Create your home and invite yourself, in the SQL editor. Whoever signs in with an invited email becomes a member automatically:
 
    ```sql
    insert into homes (name) values ('Haven home') returning id;   -- copy this id
-   insert into home_members (home_id, user_id)
-     select '<home id>', id from auth.users where email = '<your email>';
+   insert into home_invites (email, home_id) values ('<your email>', '<home id>');
    ```
 
    Repeat the second line for each person who should see the home and get alerts.
@@ -94,17 +118,17 @@ If the internet drops, readings and events wait in `~/.haven/outbox.sqlite` and 
    supabase link --project-ref <project ref>
    ```
 
-3. Store the secrets and deploy the function from the `code/cloud` folder:
+3. Store the secrets and deploy the function. Run these from the `code/cloud` folder, which holds `supabase/functions/notify`:
 
    ```bash
    supabase secrets set VAPID_PUBLIC_KEY=<public> VAPID_PRIVATE_KEY=<private> VAPID_SUBJECT=mailto:<your email> WEBHOOK_SECRET=<long random string>
    ```
 
    ```bash
-   supabase functions deploy notify --no-verify-jwt
+   supabase functions deploy notify --no-verify-jwt --use-api
    ```
 
-4. Go to **Database > Webhooks** and create a webhook. Set table `events`, event `INSERT`, type HTTP request and method POST. The URL is `https://<project>.supabase.co/functions/v1/notify`. Add the header `x-webhook-secret: <the same random string>`.
+4. Connect events to the function. Either run `webhook.sql.template` in the SQL editor with its two placeholders filled in, or go to **Database > Webhooks** and create one there. For a Webhooks entry, set table `events`, event `INSERT`, type HTTP request and method POST. The URL is `https://<project>.supabase.co/functions/v1/notify`, with the header `x-webhook-secret: <the same random string>`.
 
 The phone app needs the **public** VAPID key when it is built (see the dashboard README). On iPhone, alerts work only after you add the app to the Home Screen and allow notifications. That needs iOS 16.4 or later.
 

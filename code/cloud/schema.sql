@@ -17,6 +17,38 @@ create table if not exists public.home_members (
   primary key (home_id, user_id)
 );
 
+-- people allowed into a home: whoever signs in with one of these emails becomes a member
+-- (setup_cloud.command adds yours; add more with: insert into home_invites values ('<email>', '<home id>');)
+create table if not exists public.home_invites (
+  email text primary key,
+  home_id uuid not null references public.homes on delete cascade,
+  created_at timestamptz not null default now()
+);
+
+create or replace function public.haven_accept_invites() returns trigger
+  language plpgsql security definer set search_path = public as
+$$
+begin
+  if tg_table_name = 'users' then             -- someone signed up: join the homes they were invited to
+    insert into public.home_members (home_id, user_id)
+      select i.home_id, new.id from public.home_invites i where lower(i.email) = lower(new.email)
+      on conflict do nothing;
+  else                                        -- an invite for someone who already has an account
+    insert into public.home_members (home_id, user_id)
+      select new.home_id, u.id from auth.users u where lower(u.email) = lower(new.email)
+      on conflict do nothing;
+  end if;
+  return new;
+end
+$$;
+
+drop trigger if exists haven_accept_invites on auth.users;
+create trigger haven_accept_invites after insert on auth.users
+  for each row execute function public.haven_accept_invites();
+drop trigger if exists haven_accept_invites on public.home_invites;
+create trigger haven_accept_invites after insert on public.home_invites
+  for each row execute function public.haven_accept_invites();
+
 -- every device's readings, about one row per device every 10 s (READINGS_EVERY_S)
 create table if not exists public.readings (
   id bigserial primary key,
@@ -89,6 +121,7 @@ $$ select exists (select 1 from public.home_members where home_id = h and user_i
 
 alter table public.homes enable row level security;
 alter table public.home_members enable row level security;
+alter table public.home_invites enable row level security;   -- no policies: only the setup script/admin
 alter table public.readings enable row level security;
 alter table public.room_state enable row level security;
 alter table public.hub_state enable row level security;

@@ -1,6 +1,7 @@
 // Supabase Edge Function "notify": sends a phone alert (Web Push) for Haven events.
 //
-// Called by a Database Webhook on INSERT into public.events (see ../../README.md).
+// Called on every INSERT into public.events by the trigger in webhook.sql.template
+// (or a Database Webhook); see code/cloud/README.md.
 // Secrets (supabase secrets set ...):
 //   VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY   from: npx web-push generate-vapid-keys
 //   VAPID_SUBJECT                         e.g. mailto:you@example.com (who to contact about the pushes)
