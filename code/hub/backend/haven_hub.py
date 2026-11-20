@@ -9,11 +9,18 @@ Haven hub (Raspberry Pi 5)
   GET  /video/<device>.mjpg  the gas node's camera with the plume overlay (room page);
                              add ?raw=1 for the plain camera
   POST /api/reref/<device>   re-learn the still scene for that camera
+  POST /api/hush/<room>      dismiss: the room's speaker stays quiet for HUSH_S (DELETE = undo)
+  GET|POST /api/privacy/<device>  privacy mode: no picture anywhere, detection keeps running
+  POST /api/record/<device>  record a clip for tuning (see the recording section)
 
 Gas plume detection (BOS, bos.py): for every gas node the hub keeps the node's camera
 stream (http://<node>:81/stream) open all the time and runs the BOS detector on it. A
 plume plus a high CO or methane reading puts that room at "danger", which also goes back
 to the node as {"alarm": 2}; either one alone is "attention" ({"alarm": 1}). If the hub is down, the node runs the same detector itself.
+
+The one exception is sustained CO: CO is rarely visible to BOS, so a CO exposure score
+(concentration x time, scaled to UL 2034's alarm points, see CO_DOSE_POINTS) can reach
+"danger" without a plume.
 
 Setup (pi/setup.sh does this):
   sudo apt install python3-opencv python3-numpy
@@ -25,8 +32,11 @@ The dashboard (../dist, built with `pnpm build`) is served at http://<pi>:5000/ 
 polls /api/state every 1-2 s. The room page shows <img src="{stream_url}">, which is
 the hub's relay of the camera with the plume overlay.
 """
+import json
 import logging
+import math
 import os
+import queue
 import threading
 import time
 import urllib.request
@@ -45,6 +55,26 @@ app = Flask(__name__, static_folder=DIST, static_url_path="")
 LOCK = threading.Lock()
 DEVICES = {}            # device_id -> dict
 STALE_S = 15            # a device silent this long is treated as offline
+
+# Hush ("dismiss" on the phone or the hub screen): the room's speaker stays quiet for HUSH_S;
+# the screens and LEDs keep showing the real level. It ends early if the level rises above
+# the level it was hushed at, or when the room clears (so the next alarm isn't pre-hushed).
+HUSH_S = 300
+HUSH = {}               # room_id -> {"until": t, "level": alarm level when hushed, "by": who}
+
+# Events (level changes, plume, hush, privacy) go to every listener, e.g. the cloud uploader.
+EVENT_LISTENERS = []
+LAST_ROOM = {}          # room_id -> (level, plume) last seen, to spot changes
+
+
+def emit_event(kind, **data):
+    ev = dict(kind=kind, time=time.time(), **data)
+    log.info("event: %s %s", kind, {k: v for k, v in data.items() if k != "state"})
+    for fn in EVENT_LISTENERS:
+        try:
+            fn(ev)
+        except Exception as e:  # a listener must never break the hub
+            log.warning("event listener failed: %s", e)
 
 ROOMS = [
     ("main_bedroom", "Main bedroom"),
@@ -101,6 +131,21 @@ PM_SMOOTHING = 0.2      # exponential smoothing on PM2.5 (the AQI itself is a 24
 # No reading (warming up / offline) from the confirming sensors does not confirm.
 CONFIRM_METRICS = ("co", "ch4_ratio")
 CONFIRM_AT = "attention"
+
+# Exception: sustained CO reaches GET OUT on its own, scaled by concentration and time.
+# The plume+gas gate exists because BOS misreads; the CO sensor does not need the camera,
+# and diffuse CO at room temperature bends light too little for BOS to see.
+# Every reading adds (seconds since the last reading) / T(ppm) to an exposure score, and
+# GET OUT fires at 1.0 while CO is still at attention or above. T(ppm) passes through the
+# EARLIEST alarm time UL 2034 allows at each of its test points (70 ppm: 60-240 min,
+# 150 ppm: 10-50 min, 400 ppm: 4-15 min), interpolated on log-log axes and held at the
+# last point above 400 ppm. Below 70 ppm the score decays with the room-air half-life of
+# carboxyhemoglobin (published values: about 3-6 h), so a repeat exposure re-escalates sooner.
+# Methane stays gated: the SEN0565 is qualitative only (DFRobot wiki).
+# Keep in sync with CO_DOSE_* in haven_gas_node.ino.
+CO_DOSE_POINTS = ((70, 60.0), (150, 10.0), (400, 4.0))   # (ppm, minutes to GET OUT at that level)
+CO_DOSE_HALF_LIFE_MIN = 240.0
+CO_DOSE_MAX_STEP_S = 10.0   # a gap in readings never counts as more exposure than this
 BOS_PARAMS = {}         # overrides for bos.DEFAULTS, e.g. {"k_sigma": 6.0}
 STREAM_STALE_S = 5      # no frame this long = camera stream down
 CAMERA_GRACE_S = 15     # time to open a new camera stream before it counts as a fault
@@ -109,9 +154,117 @@ CAMERAS = {}            # device_id -> Camera
 
 
 def placeholder_jpeg(text):
+    """Grey 480x480 frame with centred text; '\\n' starts a new line."""
     img = np.full((480, 480, 3), 40, np.uint8)
-    cv2.putText(img, text, (16, 250), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (220, 220, 220), 2, cv2.LINE_AA)
+    lines = text.split("\n")
+    y = 250 - 18 * (len(lines) - 1)
+    for line in lines:
+        (w, _), _ = cv2.getTextSize(line, cv2.FONT_HERSHEY_SIMPLEX, 0.65, 2)
+        cv2.putText(img, line, (max(8, (480 - w) // 2), y), cv2.FONT_HERSHEY_SIMPLEX, 0.65,
+                    (220, 220, 220), 2, cv2.LINE_AA)
+        y += 36
     return cv2.imencode(".jpg", img)[1].tobytes()
+
+
+# ---------------------------------------------------------------------------
+# Settings that survive a restart (privacy mode per camera, ...)
+# ---------------------------------------------------------------------------
+SETTINGS_PATH = os.path.expanduser(os.environ.get("HAVEN_SETTINGS", "~/.haven/settings.json"))
+SETTINGS = {"privacy": {}}
+
+
+def load_settings():
+    try:
+        with open(SETTINGS_PATH) as f:
+            SETTINGS.update(json.load(f))
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        log.warning("settings: could not read %s (%s), using defaults", SETTINGS_PATH, e)
+
+
+def save_settings():
+    try:
+        os.makedirs(os.path.dirname(SETTINGS_PATH), exist_ok=True)
+        tmp = SETTINGS_PATH + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(SETTINGS, f, indent=2)
+        os.replace(tmp, SETTINGS_PATH)
+    except Exception as e:
+        log.warning("settings: could not save %s (%s)", SETTINGS_PATH, e)
+
+
+load_settings()
+
+# Privacy mode: the camera picture is never shown or relayed (kiosk, phone, recordings),
+# but the hub keeps running BOS on the stream, so gas detection stays on.
+PRIVACY_JPEG = placeholder_jpeg("Privacy mode\nGas detection is still on")
+
+
+# ---------------------------------------------------------------------------
+# Clip recording, for tuning BOS on real scenes (bos_replay.py replays them)
+#   POST /api/record/<device>?label=lighter&seconds=60   start (max 180 s)
+#   POST /api/record/<device>/mark?event=gas_on|gas_off  mark when gas really starts/stops
+#   POST /api/record/<device>/stop                       stop early
+#   GET  /api/record/<device>                            status
+# Clips are raw JPEGs exactly as the node sent them, plus meta.jsonl (detector status and the
+# room's sensor readings per frame) and truth.json (the gas marks). They stay on the Pi.
+# ---------------------------------------------------------------------------
+CLIPS_DIR = os.path.expanduser(os.environ.get("HAVEN_CLIPS", "~/haven_clips"))
+RECORD_MAX_S = 180
+REC_QUEUE = queue.Queue(maxsize=600)
+
+
+def recorder_worker():
+    """Writes queued frames. A (rec, None, truth) item closes the clip after its frames."""
+    while True:
+        rec, jpg, meta = REC_QUEUE.get()
+        try:
+            if jpg is None:
+                rec["meta"].close()
+                with open(os.path.join(rec["dir"], "truth.json"), "w") as f:
+                    json.dump(meta, f, indent=1)
+                continue
+            with open(os.path.join(rec["dir"], f"{meta['i']:06d}.jpg"), "wb") as f:
+                f.write(jpg)
+            rec["meta"].write(json.dumps(meta) + "\n")
+        except Exception as e:
+            log.warning("recorder: %s", e)
+
+
+threading.Thread(target=recorder_worker, daemon=True, name="recorder").start()
+
+
+def finish_recording(cam, reason):
+    rec, cam.recording = cam.recording, None
+    if not rec:
+        return None
+    marks, gas, on = rec["marks"], [], None
+    for t, ev in marks:
+        if ev == "gas_on" and on is None:
+            on = t
+        elif ev == "gas_off" and on is not None:
+            gas.append([on, t])
+            on = None
+    if on is not None:
+        gas.append([on, time.time()])
+    truth = {"gas": gas, "label": rec["label"], "marks": marks, "stopped": reason}
+    REC_QUEUE.put((rec, None, truth))   # after the clip's last frame, so nothing is lost
+    log.info("%s: recording %s finished (%s): %d frames", cam.id, rec["dir"], reason, rec["n"])
+    return rec
+
+
+def set_privacy(device_id, on):
+    with LOCK:
+        SETTINGS["privacy"][device_id] = bool(on)
+        save_settings()
+        cam = CAMERAS.get(device_id)
+        if cam:
+            cam.privacy = bool(on)
+            if on and cam.recording:
+                finish_recording(cam, "privacy mode")
+    emit_event("privacy", device=device_id, on=bool(on))
+    return bool(on)
 
 
 class Camera:
@@ -132,6 +285,8 @@ class Camera:
         self.raw_seq = 0
         self.raw_viewers = 0
         self.reref = False
+        self.privacy = bool(SETTINGS["privacy"].get(device_id, False))
+        self.recording = None
         threading.Thread(target=camera_worker, args=(self,), daemon=True, name=f"cam-{device_id}").start()
 
     @property
@@ -150,7 +305,9 @@ class Camera:
         return dict(streaming=self.streaming, plume=self.plume, fps=round(self.fps, 1),
                     phase=self.status["phase"], usable=self.status["usable"], textured=self.status.get("textured", 0),
                     cluster=self.status["cluster"], max_ratio=round(self.status["max_ratio"], 2),
-                    disturbed=self.status["disturbed"], moving=bool(self.status.get("moving")))
+                    disturbed=self.status["disturbed"], moving=bool(self.status.get("moving")),
+                    privacy=self.privacy, occluded=int(self.status.get("occluded", 0)),
+                    recording=bool(self.recording))
 
 
 def read_mjpeg(url):
@@ -197,6 +354,21 @@ def camera_worker(cam):
                 frames += 1
                 if now - fps_t0 >= 2:
                     cam.fps, frames, fps_t0 = frames / (now - fps_t0), 0, now
+                rec = cam.recording
+                if rec:
+                    if now >= rec["until"] or cam.privacy:
+                        finish_recording(cam, "privacy mode" if cam.privacy else "time up")
+                    else:
+                        meta = dict(i=rec["n"], t=now, status={k: v for k, v in cam.status.items()
+                                                               if isinstance(v, (int, float, bool, str))},
+                                    sensors=room_sensor_snapshot(cam.id))
+                        rec["n"] += 1
+                        try:
+                            REC_QUEUE.put_nowait((rec, jpg, meta))
+                        except queue.Full:
+                            log.warning("%s: recorder falling behind, frame dropped", cam.id)
+                if cam.privacy:
+                    continue   # detection above still ran; nothing visual is kept or encoded
                 if cam.raw_viewers > 0:
                     cam.raw_jpeg = jpg
                     cam.raw_seq += 1
@@ -216,6 +388,14 @@ def camera_worker(cam):
         time.sleep(2)
 
 
+def room_sensor_snapshot(device_id):
+    """Latest readings of every device in the same room as this camera (for clip metadata)."""
+    with LOCK:
+        room = DEVICES.get(device_id, {}).get("room")
+        return {dev: {k: v for k, v in d.get("metrics", {}).items()}
+                for dev, d in DEVICES.items() if room and d.get("room") == room}
+
+
 def classify(key, value):
     m = METRICS[key]
     level = "clear"
@@ -224,6 +404,35 @@ def classify(key, value):
         if t is not None and value >= t:
             level = name
     return level
+
+
+def co_minutes_to_danger(ppm):
+    """Minutes of steady exposure at this CO level before GET OUT; None below the first point."""
+    pts = CO_DOSE_POINTS
+    if ppm < pts[0][0]:
+        return None
+    if ppm >= pts[-1][0]:
+        return pts[-1][1]
+    for (c0, t0), (c1, t1) in zip(pts, pts[1:]):
+        if ppm < c1:
+            f = math.log(ppm / c0) / math.log(c1 / c0)
+            return math.exp(math.log(t0) + f * (math.log(t1) - math.log(t0)))
+    return pts[-1][1]
+
+
+def update_co_dose(dev, co, now):
+    """Advance a gas node's CO exposure score by the time since its last reading."""
+    last = dev.get("co_dose_t")
+    dev["co_dose_t"] = now
+    dose = dev.get("co_dose", 0.0)
+    if last is not None:
+        dt = max(0.0, now - last)
+        minutes = co_minutes_to_danger(co) if isinstance(co, (int, float)) else None
+        if minutes:
+            dose += min(dt, CO_DOSE_MAX_STEP_S) / (minutes * 60)
+        else:   # below 70 ppm, warming up or no reading
+            dose *= 0.5 ** (dt / (CO_DOSE_HALF_LIFE_MIN * 60))
+    dev["co_dose"] = dose
 
 
 def bar_fill(key, value):
@@ -245,24 +454,31 @@ def room_state(room_id, now):
     state = dict(id=room_id, name=ROOM_NAMES.get(room_id, room_id), level="no_device",
                  label=LABELS["no_device"], alarm=0, fill=0.0, degraded=False,
                  stream_url=None, streaming=False, camera=None, plume=False, metrics=[],
-                 worst_metric=None)
+                 worst_metric=None, co_exposure=0.0, privacy=False)
     if not devs:
         return state
 
     worst, alarm, fill, any_live = "clear", 0, 0.0, False
     worst_metric = None
     confirm_level, confirm_key = "clear", None
+    co_exposure, co_sustained = 0.0, False
     for dev_id, dev in devs:
         live = (now - dev.get("last_seen", 0)) < STALE_S
         any_live = any_live or live
         if not live:
             state["degraded"] = True
+        if live and "co_dose" in dev:
+            co = dev.get("metrics", {}).get("co")
+            co_exposure = max(co_exposure, dev["co_dose"])
+            if dev["co_dose"] >= 1.0 and isinstance(co, (int, float)) and co >= METRICS["co"]["attention"]:
+                co_sustained = True
         cam = CAMERAS.get(dev_id)
         if live and cam and cam.url:
             # The dashboard shows the hub's relay (camera + plume overlay), not the node itself
             state["stream_url"] = f"/video/{dev_id}.mjpg"
             state["streaming"] = cam.streaming
             state["camera"] = dict(device=dev_id, **cam.summary())
+            state["privacy"] = cam.privacy
             if cam.faulty:
                 state["degraded"] = True
             if cam.plume:
@@ -297,6 +513,11 @@ def room_state(room_id, now):
         worst, worst_metric = "danger", "plume"
         alarm = 2
         state["confirmed_by"] = confirm_key
+    elif co_sustained:
+        # Sustained CO: GET OUT without a plume (see CO_DOSE_POINTS)
+        worst, worst_metric = "danger", "co"
+        alarm = 2
+        state["confirmed_by"] = "co_exposure"
     else:
         # One signal on its own is never GET OUT
         if worst == "danger":
@@ -311,6 +532,16 @@ def room_state(room_id, now):
     state["alarm"] = alarm if any_live else 0
     state["fill"] = fill
     state["worst_metric"] = worst_metric
+    state["co_exposure"] = round(co_exposure, 3)   # 1.0 = sustained-CO GET OUT
+    hush = HUSH.get(room_id)
+    if hush:
+        if now >= hush["until"] or state["alarm"] == 0 or state["alarm"] > hush["level"]:
+            HUSH.pop(room_id, None)
+            why = "time up" if now >= hush["until"] else ("room clear" if state["alarm"] == 0 else "level rose")
+            emit_event("hush_end", room=room_id, reason=why)
+        else:
+            state["hush_s"] = int(hush["until"] - now)
+    state.setdefault("hush_s", 0)
     return state
 
 
@@ -352,6 +583,8 @@ def ingest():
             prev = dev["ema"].get("pm25")
             metrics["pm25"] = pm if prev is None else prev + PM_SMOOTHING * (pm - prev)
             dev["ema"]["pm25"] = metrics["pm25"]
+        if "co" in metrics:
+            update_co_dose(dev, metrics["co"], now)
         dev.update(room=room, kind=d.get("kind"), ip=d.get("ip") or request.remote_addr,
                    stream=d.get("stream"), streaming=d.get("streaming"),
                    local_level=d.get("local_level"), sensor_ok=d.get("sensor_ok"),
@@ -360,18 +593,106 @@ def ingest():
         if d.get("stream"):
             cam = CAMERAS.get(dev_id) or CAMERAS.setdefault(dev_id, Camera(dev_id))
             cam.url = d["stream"]
-        alarm = room_state(room, now)["alarm"]
-    return jsonify(alarm=alarm)
+        rs = room_state(room, now)
+        track_room(rs)
+    return jsonify(alarm=rs["alarm"], hush_s=rs["hush_s"])
+
+
+def track_room(rs):
+    """Emit an event when a room's level or plume state changes (caller holds LOCK)."""
+    prev = LAST_ROOM.get(rs["id"])
+    cur = (rs["level"], bool(rs["plume"]))
+    LAST_ROOM[rs["id"]] = cur
+    if prev is None or prev == cur:
+        return
+    if prev[0] != cur[0]:
+        emit_event("level", room=rs["id"], room_name=rs["name"], level=rs["level"], previous=prev[0],
+                   alarm=rs["alarm"], worst=rs.get("worst_metric"), confirmed_by=rs.get("confirmed_by"))
+    if prev[1] != cur[1]:
+        emit_event("plume" if cur[1] else "plume_clear", room=rs["id"], room_name=rs["name"])
+
+
+def hush_room(room_id, by="hub screen"):
+    """Silence the room's speaker for HUSH_S. Returns (ok, message)."""
+    with LOCK:
+        rs = room_state(room_id, time.time())
+        if rs["alarm"] == 0:
+            return False, "nothing to hush: the room is not alarming"
+        HUSH[room_id] = dict(until=time.time() + HUSH_S, level=rs["alarm"], by=by)
+    emit_event("hush", room=room_id, room_name=rs["name"], level=rs["level"], seconds=HUSH_S, by=by)
+    return True, f"hushed for {HUSH_S // 60} min"
+
+
+def unhush_room(room_id, by="hub screen"):
+    with LOCK:
+        had = HUSH.pop(room_id, None)
+    if had:
+        emit_event("hush_end", room=room_id, reason=f"cancelled by {by}")
+    return bool(had)
+
+
+@app.route("/api/hush/<room_id>", methods=["POST", "DELETE"])
+def hush(room_id):
+    """POST: dismiss the room's alarm sound for HUSH_S. DELETE: sound again now."""
+    if room_id not in ROOM_NAMES and not any(d.get("room") == room_id for d in DEVICES.values()):
+        return jsonify(error="unknown room"), 404
+    if request.method == "DELETE":
+        return jsonify(room=room_id, hushed=False, cancelled=unhush_room(room_id))
+    ok, msg = hush_room(room_id, by=(request.get_json(silent=True) or {}).get("by", "hub screen"))
+    return (jsonify(room=room_id, hushed=True, seconds=HUSH_S, message=msg) if ok
+            else (jsonify(room=room_id, hushed=False, error=msg), 409))
+
+
+def build_state(now):
+    """Everything the dashboard home screen needs (caller holds LOCK)."""
+    rooms = [room_state(rid, now) for rid, _ in ROOMS]
+    known = {rid for rid, _ in ROOMS}
+    rooms += [room_state(r, now) for r in {d.get("room") for d in DEVICES.values()} - known]
+    for r in rooms:
+        if r["level"] != "no_device":
+            track_room(r)    # also catches a room going offline (no posts to notice it)
+    return dict(overall=overall_state(rooms), rooms=rooms, time=now)
+
+
+def build_devices(now):
+    """Raw per-device data (caller holds LOCK)."""
+    return {k: {**{kk: vv for kk, vv in v.items() if kk != "ema"}, "age_s": round(now - v.get("last_seen", 0), 1),
+                "camera": CAMERAS[k].summary() if k in CAMERAS else None}
+            for k, v in DEVICES.items()}
+
+
+def snapshot():
+    """(state, devices) for the cloud uploader: the same JSON the dashboard gets."""
+    now = time.time()
+    with LOCK:
+        return build_state(now), build_devices(now)
+
+
+def apply_command(kind, target, args, by="phone"):
+    """Run a command from the cloud (the phone). Returns (ok, result)."""
+    if kind == "hush":
+        ok, msg = hush_room(target, by=by)
+        return ok, {"message": msg}
+    if kind == "unhush":
+        return True, {"cancelled": unhush_room(target, by=by)}
+    if kind == "privacy":
+        if "on" not in args:
+            return False, {"error": "args.on missing"}
+        return True, {"privacy": set_privacy(target, args["on"])}
+    if kind == "reref":
+        cam = CAMERAS.get(target)
+        if not cam:
+            return False, {"error": "no camera for that device"}
+        cam.reref = True
+        return True, {}
+    return False, {"error": f"unknown command {kind}"}
 
 
 @app.get("/api/state")
 def state():
     now = time.time()
     with LOCK:
-        rooms = [room_state(rid, now) for rid, _ in ROOMS]
-        known = {rid for rid, _ in ROOMS}
-        rooms += [room_state(r, now) for r in {d.get("room") for d in DEVICES.values()} - known]
-    return jsonify(overall=overall_state(rooms), rooms=rooms, time=now)
+        return jsonify(build_state(now))
 
 
 @app.get("/api/room/<room_id>")
@@ -384,9 +705,7 @@ def room(room_id):
 def devices():
     now = time.time()
     with LOCK:
-        return jsonify({k: {**v, "age_s": round(now - v.get("last_seen", 0), 1),
-                            "camera": CAMERAS[k].summary() if k in CAMERAS else None}
-                        for k, v in DEVICES.items()})
+        return jsonify(build_devices(now))
 
 
 @app.post("/api/reref/<device_id>")
@@ -396,6 +715,70 @@ def reref(device_id):
         return jsonify(error="no camera for that device"), 404
     cam.reref = True
     return jsonify(ok=True)
+
+
+@app.route("/api/privacy/<device_id>", methods=["GET", "POST"])
+def privacy(device_id):
+    """GET: is privacy mode on? POST {"on": true|false}: switch it (detection keeps running)."""
+    if request.method == "POST":
+        d = request.get_json(force=True, silent=True) or {}
+        if "on" not in d:
+            return jsonify(error='send {"on": true} or {"on": false}'), 400
+        set_privacy(device_id, d["on"])
+    return jsonify(device=device_id, privacy=bool(SETTINGS["privacy"].get(device_id, False)))
+
+
+def record_status(cam):
+    rec = cam.recording
+    if not rec:
+        return dict(device=cam.id, recording=False)
+    return dict(device=cam.id, recording=True, label=rec["label"], dir=rec["dir"], frames=rec["n"],
+                seconds_left=round(max(0.0, rec["until"] - time.time()), 1), marks=rec["marks"])
+
+
+@app.route("/api/record/<device_id>", methods=["GET", "POST"])
+def record(device_id):
+    cam = CAMERAS.get(device_id)
+    if not cam:
+        return jsonify(error="no camera for that device"), 404
+    if request.method == "GET":
+        return jsonify(record_status(cam))
+    if cam.privacy:
+        return jsonify(error="privacy mode is on for this camera; recording is off"), 409
+    if cam.recording:
+        return jsonify(error="already recording", **record_status(cam)), 409
+    label = "".join(c for c in request.args.get("label", "clip") if c.isalnum() or c in "-_")[:40] or "clip"
+    try:
+        seconds = min(RECORD_MAX_S, max(1.0, float(request.args.get("seconds", 60))))
+    except ValueError:
+        return jsonify(error="seconds must be a number"), 400
+    path = os.path.join(CLIPS_DIR, device_id, time.strftime("%Y%m%d_%H%M%S") + "_" + label)
+    os.makedirs(path, exist_ok=True)
+    cam.recording = dict(dir=path, label=label, until=time.time() + seconds, n=0, marks=[],
+                         meta=open(os.path.join(path, "meta.jsonl"), "w"))
+    log.info("%s: recording %s for %.0f s", device_id, path, seconds)
+    return jsonify(record_status(cam))
+
+
+@app.post("/api/record/<device_id>/mark")
+def record_mark(device_id):
+    cam = CAMERAS.get(device_id)
+    if not cam or not cam.recording:
+        return jsonify(error="not recording"), 409
+    ev = request.args.get("event")
+    if ev not in ("gas_on", "gas_off"):
+        return jsonify(error="event must be gas_on or gas_off"), 400
+    cam.recording["marks"].append([time.time(), ev])
+    return jsonify(record_status(cam))
+
+
+@app.post("/api/record/<device_id>/stop")
+def record_stop(device_id):
+    cam = CAMERAS.get(device_id)
+    if not cam or not cam.recording:
+        return jsonify(error="not recording"), 409
+    rec = finish_recording(cam, "stopped")
+    return jsonify(device=device_id, recording=False, dir=rec["dir"], frames=rec["n"])
 
 
 @app.get("/video/<device_id>.mjpg")
@@ -412,11 +795,23 @@ def video(device_id):
         else:
             cam.viewers += 1
         seq = -1
+        last_sent = 0.0
         try:
             while True:
-                cur = cam.raw_seq if raw else cam.jpeg_seq
-                if cur != seq:
-                    seq, jpg = cur, (cam.raw_jpeg if raw else cam.jpeg)
+                if cam.privacy:
+                    # Re-send the placeholder now and then so the viewer's connection stays alive
+                    if seq != "privacy" or time.time() - last_sent > 2:
+                        seq, jpg = "privacy", PRIVACY_JPEG
+                    else:
+                        jpg = None
+                else:
+                    cur = cam.raw_seq if raw else cam.jpeg_seq
+                    if cur != seq:
+                        seq, jpg = cur, (cam.raw_jpeg if raw else cam.jpeg)
+                    else:
+                        jpg = None
+                if jpg is not None:
+                    last_sent = time.time()
                     yield (b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n" % len(jpg)
                            + jpg + b"\r\n")
                 time.sleep(0.05)
@@ -436,5 +831,7 @@ def dashboard():
 
 
 if __name__ == "__main__":
+    import cloud   # Supabase uploader: off unless ~/.haven/cloud.env exists (see code/cloud/README.md)
+    cloud.start(snapshot, apply_command, EVENT_LISTENERS)
     # HAVEN_PORT lets you test on a Mac, where port 5000 belongs to AirPlay Receiver
     app.run(host="0.0.0.0", port=int(os.environ.get("HAVEN_PORT", 5000)), threaded=True)

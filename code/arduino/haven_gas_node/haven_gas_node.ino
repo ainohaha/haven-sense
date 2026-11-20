@@ -19,10 +19,12 @@
 //
 // Data flow
 //   Every 2 s the node POSTs readings to the hub. The hub replies with
-//   {"alarm": 0|1|2} for this room (0 clear, 1 attention, 2 danger).
+//   {"alarm": 0|1|2, "hush_s": N} for this room (0 clear, 1 attention, 2 danger;
+//   hush_s > 0 = someone dismissed the alarm: stay quiet that long, LED still on).
 //   Danger needs both a plume on camera and CO or CH4 at attention or worse; either
-//   alone is attention. The node applies the same rule locally. Output level =
-//   max(combineLevels(local gas, local plume), hub level while reachable, manual test).
+//   alone is attention. Exception: sustained CO (exposure score, see CO_DOSE_*) is
+//   danger on its own. The node applies the same rules locally. Output level =
+//   max(localLevel(), hub level while reachable, manual test).
 //   If the hub stops answering for 15 s, the local levels alone drive the alarm.
 //
 // Arduino IDE settings
@@ -32,6 +34,7 @@
 // Library: DFRobot_MultiGasSensor (Library Manager)
 //
 // Bench endpoints (port 80):  /status   /alarm?level=0|1|2 (30 s)   /reref (fallback only)
+//                             /song?name=attention|getout (plays it once)
 // =====================================================================
 
 #include <Arduino.h>
@@ -45,6 +48,8 @@
 #include "esp_http_server.h"
 #include "img_converters.h"
 #include "DFRobot_MultiGasSensor.h"
+#include "bos_node.h"          // the node's own plume detector (fallback)
+#include "canary_audio.h"      // the alarm sounds (generated)
 
 // ---------------- CONFIG: edit these ----------------
 const char* WIFI_SSID = "HavenHub";                          // the Pi's own hotspot (pi/setup.sh)
@@ -80,6 +85,17 @@ const float CO_DANGER_PPM     = 70.0f;
 const float CH4_ATTENTION_RATIO = 1.5f;   // placeholder: calibrate from your bench test
 const float CH4_DANGER_RATIO    = 2.0f;   // placeholder: calibrate from your bench test
 
+// Sustained CO reaches GET OUT without a plume. Each reading adds (seconds since the last
+// reading) / T(ppm) to an exposure score; GET OUT at 1.0 while CO is at attention or above.
+// T passes through the earliest alarm times UL 2034 allows (70 ppm 60 min, 150 ppm 10 min,
+// 400 ppm 4 min), log-log interpolated, held at 4 min above 400 ppm. Below 70 ppm the score
+// decays with the COHb room-air half-life. Keep in sync with CO_DOSE_* in haven_hub.py.
+const float CO_DOSE_PPM[] = {70.0f, 150.0f, 400.0f};
+const float CO_DOSE_MIN[] = {60.0f, 10.0f, 4.0f};
+const int   CO_DOSE_N     = sizeof(CO_DOSE_PPM) / sizeof(CO_DOSE_PPM[0]);
+const float CO_DOSE_HALF_LIFE_MIN = 240.0f;
+const float CO_DOSE_MAX_STEP_S    = 10.0f;   // a gap in readings never counts as more exposure than this
+
 // Timing
 const uint32_t POST_INTERVAL_MS = 2000;
 const uint32_t HUB_TIMEOUT_MS   = 15000;
@@ -87,44 +103,24 @@ const uint32_t TEST_OVERRIDE_MS = 30000;
 const uint32_t BOOT_GRACE_MS    = 20000;  // time to find the hub after boot before detecting locally
 const uint32_t PLUME_HOLD_MS    = 30000;  // hub lost mid-alarm: keep alarming at least this long
 
-// Plume detection (fallback only; the hub's copy lives in backend/bos.py)
-const int   N_REF              = 16;     // frames averaged into the reference
-const int   N_NOISE            = 30;     // frames used to measure per-block noise
-const float K_SIGMA            = 6.0f;   // threshold = noise mean + K_SIGMA * noise std (higher = less sensitive)
-const float MIN_THRESH         = 0.08f;  // floor on threshold (approx. px displacement)
-const bool  WATCH_WHOLE_VIEW   = true;   // run BOS on every block of the picture, plain areas too
-const float MIN_TEXTURE        = 3.0f;   // mean gradient per pixel that counts as "textured" (more sensitive);
-                                         // with WATCH_WHOLE_VIEW false, blocks below this are ignored
-const int   MIN_CLUSTER_BLOCKS = 4;      // touching active blocks needed for a frame to count as a hit
-const float GLOBAL_FRAC        = 0.6f;   // above this fraction active = global change, not plume
-const uint32_t CONFIRM_MS       = 2000;   // a plume must keep showing this long (fast movement is over sooner)
-const int   CONFIRM_GAP_FRAMES = 2;      // missed frames tolerated inside that time (plumes flicker)
-const int   CLEAR_FRAMES       = 15;     // consecutive clear frames to drop the alarm
-const uint32_t DISTURB_MS       = 10000;  // global change this long = camera moved / lighting: re-learn
-// Moving people and objects. Gas bends the background by about a pixel at most and keeps its
-// brightness; something solid passing in front shifts it far more or changes its brightness.
-const float MAX_SHIFT_PX       = 2.5f;   // block displacement above this = solid object, not gas
-const float MAX_BRIGHT_CHANGE  = 18.0f;  // block brightness change (0-255, after global match) above this = solid object
-const int   MOTION_BLOCKS      = 2;      // this many occluded blocks = something is moving in view
-const uint32_t MOTION_COOLDOWN_MS = 3000;   // keep ignoring plumes this long after movement stops
-const uint32_t STATIC_OCCLUSION_MS = 15000; // object that arrived and stays put this long joins the scene
-const uint32_t REREF_INTERVAL_MS = 10UL * 60UL * 1000UL;  // refresh reference when quiet this long
-// A plume shimmers, so its blocks change from frame to frame. Something that moved and then
-// stayed put (camera bumped, object set down) gives the same high score every frame.
-const float FROZEN_FLUX        = 0.4f;   // mean frame-to-frame change of active blocks (in thresholds)
-const uint32_t FROZEN_MS       = 30000;  // a "plume" that has not moved this long = scene change: re-learn
+// Plume detection while the hub is away: settings and code in bos_node.h (the hub's richer
+// version is backend/bos.py). Camera settings:
 const bool  LOCK_EXPOSURE      = true;
 const bool  CAM_UPSIDE_DOWN    = true;   // camera is mounted upside down: rotate the image 180 degrees   // set false if the image goes too dark/bright after startup
 
 // Stream to the hub
-const uint32_t VIEW_INTERVAL_MS = 100;   // max ~10 frames/s
+const uint32_t VIEW_INTERVAL_MS = 66;    // max ~15 frames/s (check the node keeps up: [hub] line shows fps)
 const int      JPEG_QUALITY     = 92;    // high: JPEG blocking noise eats into BOS sensitivity
 
 // Sound
 const int   SAMPLE_RATE = 16000;
 const int   CHUNK_MS    = 50;
-const float TONE_HZ     = 3000.0f;   // 150 full cycles per 50 ms chunk, so no clicks
-const float AMPLITUDE   = 9000.0f;   // of 32767; raise carefully for a small speaker
+// Alarm sounds: real canary song (canary_audio.h, made by make_canary_audio.py from
+// xeno-canto XC347441 by Tero Linjama, CC BY-NC-SA 4.0).
+//   Attention: a short song, once, when the room enters Attention.
+//   GET OUT:   a loud canary song on repeat until the danger clears or someone hushes it.
+const float ATTENTION_VOLUME = 0.5f;  // 0..1 of full scale
+const float GETOUT_VOLUME    = 1.0f;  // full scale; lower it if the XIAO browns out (resets) when it plays
 // ----------------------------------------------------
 
 DFRobot_GAS_I2C gas(&Wire, 0x74);
@@ -142,6 +138,9 @@ float ch4Ratio = NAN;
 bool  ch4Ready = false;
 float ch4BaseSum = 0.0f;
 int   ch4BaseCount = 0;
+float coDose = 0.0f;                  // CO exposure score, 1.0 = sustained-CO GET OUT
+uint32_t lastDoseMs = 0;
+volatile bool coSustained = false;
 
 // Alarm state
 volatile int hubLevel = 0;
@@ -154,21 +153,6 @@ volatile uint32_t lastHubOk = 0;
 volatile int streamClients = 0;
 uint32_t lastWifiTry = 0;
 
-// ---- BOS (240x240 grayscale, 16 px blocks) ----
-const int W = 240, H = 240, BS = 16;   // square frame (FRAMESIZE_240X240)
-const int BX = W / BS, BY = H / BS, NB = BX * BY;
-uint16_t* refSum = nullptr;           // sum of N_REF frames, in PSRAM
-float refMean = 0;
-bool  refValid = false;
-float blockG[NB], blockThr[NB], blockScore[NB];
-float blockBright[NB];   // block brightness minus the reference's (after global brightness match)
-bool  blockOccl[NB];     // something solid in front of the background here
-bool  blockUsable[NB], blockActive[NB];
-bool  blockTextured[NB];   // enough detail to measure shifts in pixels
-volatile int usableCount = 0;
-volatile int statActive = 0, statCluster = 0;
-volatile float statMax = 0;
-volatile bool statMoving = false;
 volatile bool rerefRequested = false;
 
 // Frame handed to the stream server (raw camera frame, untouched: the hub needs it clean)
@@ -178,8 +162,13 @@ volatile uint32_t viewSeq = 0;
 
 // Audio buffers: stereo interleaved, same sample on both channels
 const int FRAMES = SAMPLE_RATE * CHUNK_MS / 1000;  // 800 frames
-int16_t toneBuf[FRAMES * 2];
-int16_t silenceBuf[FRAMES * 2];
+int16_t chunkBuf[FRAMES * 2];
+
+// Hush (dismiss from the phone or the hub screen): the hub says how long to stay quiet.
+// The LED keeps showing the level. A level higher than when the hush started cancels it.
+volatile uint32_t hushUntil = 0;
+volatile int hushLevel = 0;
+volatile int songRequest = -1;        // bench test: /song?name=attention|getout plays it once
 
 httpd_handle_t ctrlServer = NULL;
 httpd_handle_t streamServer = NULL;
@@ -198,8 +187,13 @@ int combineLevels(int gas, bool plume) {
   return 0;
 }
 
+// The node's own verdict: the plume rule above, plus sustained CO on its own
+int localLevel() {
+  return coSustained ? 2 : combineLevels(gasLevel, plumeLocal);
+}
+
 int currentLevel() {
-  int lvl = combineLevels(gasLevel, plumeLocal);
+  int lvl = localLevel();
   if (hubAlive()) lvl = max(lvl, (int)hubLevel);
   if (testUntil != 0 && (int32_t)(testUntil - millis()) > 0) lvl = max(lvl, (int)testLevel);
   return lvl;
@@ -223,14 +217,7 @@ void setLed(int level, bool blinkOff) {
 }
 
 // ============================== AUDIO ==============================
-void buildAudio() {
-  for (int i = 0; i < FRAMES; i++) {
-    int16_t v = (int16_t)(sinf(2.0f * PI * TONE_HZ * i / SAMPLE_RATE) * AMPLITUDE);
-    toneBuf[2 * i] = v;
-    toneBuf[2 * i + 1] = v;
-  }
-  memset(silenceBuf, 0, sizeof silenceBuf);
-}
+static_assert(CANARY_RATE == SAMPLE_RATE, "canary_audio.h must be made at SAMPLE_RATE");
 
 void ampEnable(bool on) {
   if (PIN_AMP_SD < 0) return;
@@ -238,39 +225,71 @@ void ampEnable(bool on) {
   else { pinMode(PIN_AMP_SD, OUTPUT); digitalWrite(PIN_AMP_SD, LOW); }
 }
 
-// Runs forever. Writes a 50 ms chunk (tone or silence) every cycle, so the
-// I2S DMA never repeats a stale buffer and the pattern timing stays exact.
+struct Player {
+  const int16_t* clip = nullptr;
+  uint32_t len = 0, pos = 0;
+  bool loop = false;
+  float vol = 0;
+  void play(const int16_t* c, uint32_t n, bool l, float v) { clip = c; len = n; pos = 0; loop = l; vol = v; }
+  void stop() { clip = nullptr; }
+  bool playing() const { return clip != nullptr; }
+  // Fill one 50 ms stereo chunk (same sample on both channels)
+  void fill(int16_t* buf, bool mute) {
+    for (int i = 0; i < FRAMES; i++) {
+      int16_t v = 0;
+      if (clip) {
+        if (!mute) v = (int16_t)(clip[pos] * vol);
+        if (++pos >= len) {
+          if (loop) pos = 0;
+          else clip = nullptr;
+        }
+      }
+      buf[2 * i] = buf[2 * i + 1] = v;
+    }
+  }
+};
+Player player;
+
+bool hushed(int lvl) {
+  uint32_t until = hushUntil;
+  if (until == 0) return false;
+  if ((int32_t)(until - millis()) <= 0 || lvl > hushLevel) {   // over, or it got worse
+    hushUntil = 0;
+    return false;
+  }
+  return true;
+}
+
+// Runs forever. Writes a 50 ms chunk every cycle, so the I2S DMA never repeats a stale
+// buffer and timing stays exact.
 void alarmTask(void*) {
   int lastLevel = -1;
-  uint32_t slot = 0, tick = 0;
-  int chirpSlots = 0;
+  uint32_t tick = 0;
   for (;;) {
     int lvl = currentLevel();
     if (lvl != lastLevel) {
-      ampEnable(lvl > 0);
-      slot = 0;
-      if (lvl == 1) chirpSlots = 2;          // one 100 ms chirp on entering attention
+      if (lvl == 2) player.play(CANARY_GETOUT, CANARY_GETOUT_LEN, true, GETOUT_VOLUME);
+      else if (lvl == 1 && lastLevel < 1) player.play(CANARY_ATTENTION, CANARY_ATTENTION_LEN, false, ATTENTION_VOLUME);
+      else if (lvl < lastLevel) player.stop();       // calmer now: stop the louder song
       lastLevel = lvl;
     }
+    int req = songRequest;
+    if (req >= 0) {
+      songRequest = -1;
+      if (req == 2) player.play(CANARY_GETOUT, CANARY_GETOUT_LEN, false, GETOUT_VOLUME);
+      else player.play(CANARY_ATTENTION, CANARY_ATTENTION_LEN, false, ATTENTION_VOLUME);
+    }
+    bool mute = hushed(lvl) && req < 0;
     // Fallback: green blinks off for 100 ms every 2 s, so you can see the node is on its own
     setLed(lvl, localMode && (tick % 40) < 2);
+    ampEnable(player.playing() && !mute);
 
-    bool on = false;
-    if (lvl == 2) {
-      // 4 beeps (100 ms on, 100 ms off), then 1.5 s pause; repeats
-      uint32_t s = slot % 46;
-      on = (s < 16) && ((s % 4) < 2);
-    } else if (chirpSlots > 0) {
-      on = true;
-      chirpSlots--;
-    }
-
+    player.fill(chunkBuf, mute);
     if (i2sOk) {
-      i2s.write((uint8_t*)(on ? toneBuf : silenceBuf), sizeof(toneBuf));
+      i2s.write((uint8_t*)chunkBuf, sizeof(chunkBuf));
     } else {
       vTaskDelay(pdMS_TO_TICKS(CHUNK_MS));
     }
-    slot++;
     tick++;
   }
 }
@@ -282,8 +301,9 @@ bool initCamera() {
     return false;
   }
   refSum  = (uint16_t*)ps_malloc(W * H * sizeof(uint16_t));
+  prevImg = (uint8_t*)ps_malloc(W * H);
   viewBuf = (uint8_t*)ps_malloc(W * H);
-  if (!refSum || !viewBuf) {
+  if (!refSum || !prevImg || !viewBuf) {
     Serial.println("[CAM] could not allocate frame buffers. Camera and plume detection OFF.");
     return false;
   }
@@ -340,141 +360,6 @@ camera_fb_t* grabFrame() {
   return fb;
 }
 
-// =============================== BOS ================================
-// Score per block: sum|frame - ref| / sum|gradient(ref)|  ~ apparent displacement in px
-void computeScores(const uint8_t* img) {
-  uint32_t sum = 0;
-  for (int i = 0; i < W * H; i++) sum += img[i];
-  float frameMean = sum / (float)(W * H);
-  float scale = (frameMean > 1.0f) ? (refMean / frameMean) : 1.0f;  // brightness match
-  const float invN = 1.0f / N_REF;
-
-  for (int by = 0; by < BY; by++) {
-    for (int bx = 0; bx < BX; bx++) {
-      int b = by * BX + bx;
-      if (!blockUsable[b]) { blockScore[b] = 0; blockBright[b] = 0; continue; }
-      float d = 0, sd = 0;
-      for (int y = by * BS; y < (by + 1) * BS; y++) {
-        int row = y * W;
-        for (int x = bx * BS; x < (bx + 1) * BS; x++) {
-          float diff = img[row + x] * scale - refSum[row + x] * invN;
-          d += fabsf(diff);
-          sd += diff;
-        }
-      }
-      blockScore[b] = d / blockG[b];
-      blockBright[b] = sd / (BS * BS);
-    }
-  }
-}
-
-// Size of the largest group of edge-touching active blocks
-int largestCluster() {
-  static uint8_t seen[NB];
-  static int16_t stackBuf[NB];
-  memset(seen, 0, sizeof(seen));
-  const int dx[4] = {1, -1, 0, 0}, dy[4] = {0, 0, 1, -1};
-  int best = 0;
-  for (int b = 0; b < NB; b++) {
-    if (!blockActive[b] || seen[b]) continue;
-    int sp = 0, size = 0;
-    stackBuf[sp++] = b;
-    seen[b] = 1;
-    while (sp) {
-      int c = stackBuf[--sp];
-      size++;
-      int cx = c % BX, cy = c / BX;
-      for (int k = 0; k < 4; k++) {
-        int nx = cx + dx[k], ny = cy + dy[k];
-        if (nx < 0 || ny < 0 || nx >= BX || ny >= BY) continue;
-        int n = ny * BX + nx;
-        if (blockActive[n] && !seen[n]) { seen[n] = 1; stackBuf[sp++] = n; }
-      }
-    }
-    if (size > best) best = size;
-  }
-  return best;
-}
-
-bool captureReference() {
-  Serial.println("[BOS] capturing reference: keep the scene still and clear of plumes...");
-  refValid = false;
-  for (int i = 0; i < 3; i++) {                 // flush stale frames
-    camera_fb_t* fb = esp_camera_fb_get();
-    if (fb) esp_camera_fb_return(fb);
-  }
-
-  // 1. Average reference
-  memset(refSum, 0, W * H * sizeof(uint16_t));
-  int got = 0, attempts = 0;
-  while (got < N_REF) {
-    if (++attempts > N_REF * 5) return false;
-    camera_fb_t* fb = grabFrame();
-    if (!fb) continue;
-    for (int i = 0; i < W * H; i++) refSum[i] += fb->buf[i];
-    esp_camera_fb_return(fb);
-    got++;
-  }
-  uint64_t total = 0;
-  for (int i = 0; i < W * H; i++) total += refSum[i];
-  refMean = total / (float)(W * H * N_REF);
-
-  // 2. Texture per block
-  const float invN = 1.0f / N_REF;
-  int usable = 0, textured = 0;
-  for (int by = 0; by < BY; by++) {
-    for (int bx = 0; bx < BX; bx++) {
-      int b = by * BX + bx;
-      float g = 0;
-      for (int y = by * BS; y < (by + 1) * BS; y++) {
-        int yu = max(y - 1, 0), yd = min(y + 1, H - 1);
-        for (int x = bx * BS; x < (bx + 1) * BS; x++) {
-          int xl = max(x - 1, 0), xr = min(x + 1, W - 1);
-          float gx = fabsf((float)refSum[y * W + xr] - refSum[y * W + xl]) * invN * 0.5f;
-          float gy = fabsf((float)refSum[yd * W + x] - refSum[yu * W + x]) * invN * 0.5f;
-          g += gx + gy;
-        }
-      }
-      blockTextured[b] = (g / (BS * BS)) >= MIN_TEXTURE;
-      blockUsable[b] = WATCH_WHOLE_VIEW || blockTextured[b];
-      blockG[b] = max(g, 1.0f * BS * BS);   // floor: plain blocks would divide by ~0
-      if (blockUsable[b]) usable++;
-      if (blockTextured[b]) textured++;
-    }
-  }
-  usableCount = usable;
-
-  // 3. Per-block noise floor
-  static float nMean[NB], nSq[NB];
-  for (int b = 0; b < NB; b++) { nMean[b] = 0; nSq[b] = 0; }
-  got = 0; attempts = 0;
-  while (got < N_NOISE) {
-    if (++attempts > N_NOISE * 5) return false;
-    camera_fb_t* fb = grabFrame();
-    if (!fb) continue;
-    computeScores(fb->buf);
-    esp_camera_fb_return(fb);
-    for (int b = 0; b < NB; b++) {
-      nMean[b] += blockScore[b];
-      nSq[b]   += blockScore[b] * blockScore[b];
-    }
-    got++;
-  }
-  for (int b = 0; b < NB; b++) {
-    float m = nMean[b] / N_NOISE;
-    float var = nSq[b] / N_NOISE - m * m;
-    float sd = sqrtf(var > 0 ? var : 0);
-    blockThr[b] = max(m + K_SIGMA * sd, MIN_THRESH);
-  }
-
-  Serial.printf("[BOS] reference ready. Watching %d / %d blocks (%d textured)\n", usable, NB, textured);
-  if (textured < 30) {
-    Serial.println("[BOS] WARNING: scene has little texture. BOS needs visible detail behind the plume area.");
-  }
-  refValid = true;
-  return true;
-}
-
 // ============================ HTTP SERVER ===========================
 #define PART_BOUNDARY "havenframeboundary"
 static const char* STREAM_TYPE = "multipart/x-mixed-replace;boundary=" PART_BOUNDARY;
@@ -512,17 +397,17 @@ static esp_err_t streamHandler(httpd_req_t* req) {
 }
 
 static esp_err_t statusHandler(httpd_req_t* req) {
-  char buf[400];
+  char buf[480];
   snprintf(buf, sizeof buf,
-           "{\"co\":%.1f,\"co_ok\":%s,\"ch4_mv\":%.0f,\"ch4_ratio\":%.2f,\"ch4_ready\":%s,"
+           "{\"co\":%.1f,\"co_ok\":%s,\"co_dose\":%.3f,\"co_sustained\":%s,\"ch4_mv\":%.0f,\"ch4_ratio\":%.2f,\"ch4_ready\":%s,"
            "\"hub_level\":%d,\"gas_level\":%d,\"active_level\":%d,\"stream_clients\":%d,"
            "\"camera\":%s,\"mode\":\"%s\",\"bos_usable\":%d,\"bos_active\":%d,\"bos_cluster\":%d,"
            "\"bos_max\":%.2f,\"plume_local\":%s}",
-           isnan(coPpm) ? -1.0f : coPpm, coOk ? "true" : "false",
-           isnan(ch4Mv) ? -1.0f : ch4Mv, isnan(ch4Ratio) ? -1.0f : ch4Ratio,
+           isnan(coPpm) ? -1.0f : coPpm, coOk ? "true" : "false", (double)coDose,
+           coSustained ? "true" : "false", isnan(ch4Mv) ? -1.0f : ch4Mv, isnan(ch4Ratio) ? -1.0f : ch4Ratio,
            ch4Ready ? "true" : "false", hubLevel, gasLevel, currentLevel(), streamClients,
-           cameraOk ? "true" : "false", localMode ? "fallback" : "hub", usableCount, statActive,
-           statCluster, (double)statMax, plumeLocal ? "true" : "false");
+           cameraOk ? "true" : "false", localMode ? "fallback" : "hub", usableCount, bosStat.active,
+           bosStat.cluster, (double)bosStat.maxRatio, plumeLocal ? "true" : "false");
   httpd_resp_set_type(req, "application/json");
   httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
   return httpd_resp_sendstr(req, buf);
@@ -546,6 +431,19 @@ static esp_err_t alarmHandler(httpd_req_t* req) {
   return httpd_resp_sendstr(req, "ok");
 }
 
+// Bench test: GET /song?name=attention|getout plays that sound once
+static esp_err_t songHandler(httpd_req_t* req) {
+  char q[40], v[16] = "";
+  if (httpd_req_get_url_query_str(req, q, sizeof q) == ESP_OK) httpd_query_key_value(q, "name", v, sizeof v);
+  httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+  if (strcmp(v, "attention") && strcmp(v, "getout")) {
+    httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "use /song?name=attention or /song?name=getout");
+    return ESP_FAIL;
+  }
+  songRequest = strcmp(v, "getout") == 0 ? 2 : 1;
+  return httpd_resp_sendstr(req, "ok");
+}
+
 // Re-learn the still scene (fallback detection; the hub has its own re-learn)
 static esp_err_t rerefHandler(httpd_req_t* req) {
   rerefRequested = true;
@@ -563,6 +461,7 @@ void startServers() {
     u.uri = "/status"; u.handler = statusHandler; httpd_register_uri_handler(ctrlServer, &u);
     u.uri = "/alarm";  u.handler = alarmHandler;  httpd_register_uri_handler(ctrlServer, &u);
     u.uri = "/reref";  u.handler = rerefHandler;  httpd_register_uri_handler(ctrlServer, &u);
+    u.uri = "/song";   u.handler = songHandler;   httpd_register_uri_handler(ctrlServer, &u);
   }
   if (!cameraOk) return;
   cfg.server_port = 81;
@@ -621,6 +520,35 @@ void readCH4() {
   }
   ch4Ready = ch4Baseline > 1.0f;
   ch4Ratio = ch4Ready ? ch4Mv / ch4Baseline : NAN;
+}
+
+// Minutes of steady exposure at this CO level before GET OUT; NAN below the first point
+float coMinutesToDanger(float ppm) {
+  if (isnan(ppm) || ppm < CO_DOSE_PPM[0]) return NAN;
+  if (ppm >= CO_DOSE_PPM[CO_DOSE_N - 1]) return CO_DOSE_MIN[CO_DOSE_N - 1];
+  for (int i = 0; i < CO_DOSE_N - 1; i++) {
+    if (ppm < CO_DOSE_PPM[i + 1]) {
+      float f = logf(ppm / CO_DOSE_PPM[i]) / logf(CO_DOSE_PPM[i + 1] / CO_DOSE_PPM[i]);
+      return expf(logf(CO_DOSE_MIN[i]) + f * (logf(CO_DOSE_MIN[i + 1]) - logf(CO_DOSE_MIN[i])));
+    }
+  }
+  return CO_DOSE_MIN[CO_DOSE_N - 1];
+}
+
+// Called after every CO reading
+void updateCoDose() {
+  uint32_t now = millis();
+  float dt = lastDoseMs ? (now - lastDoseMs) / 1000.0f : 0.0f;
+  lastDoseMs = now ? now : 1;
+  bool valid = coOk && now >= SENSOR_WARMUP_MS && !isnan(coPpm);
+  float minutes = valid ? coMinutesToDanger(coPpm) : NAN;
+  if (!isnan(minutes)) coDose += min(dt, CO_DOSE_MAX_STEP_S) / (minutes * 60.0f);
+  else coDose *= powf(0.5f, dt / (CO_DOSE_HALF_LIFE_MIN * 60.0f));   // below 70 ppm, warming or no reading
+  bool was = coSustained;
+  coSustained = valid && coDose >= 1.0f && coPpm >= CO_ATTENTION_PPM;
+  if (coSustained != was)
+    Serial.printf("%s sustained CO %s: %.0f ppm, exposure %.2f\n", coSustained ? ">>>" : "<<<",
+                  coSustained ? "GET OUT" : "clear", coPpm, coDose);
 }
 
 int computeGasLevel() {
@@ -716,7 +644,7 @@ void postToHub() {
            "\"stream\":%s,\"streaming\":%d,\"local_level\":%d,\"mode\":\"%s\",\"bos_usable\":%d,"
            "\"metrics\":{\"co\":%s,\"ch4_mv\":%s,\"ch4_ratio\":%s}}",
            DEVICE_ID, ROOM_ID, ip.c_str(), stream, streamClients,
-           combineLevels(gasLevel, plumeLocal), localMode ? "fallback" : "hub", usableCount,
+           localLevel(), localMode ? "fallback" : "hub", usableCount,
            sCo, sMv, sRatio);
   Serial.println(body);
 
@@ -741,6 +669,17 @@ void postToHub() {
         }
       }
     }
+    int h = resp.indexOf("\"hush_s\"");
+    if (h >= 0) {
+      int colon = resp.indexOf(':', h);
+      long secs = colon >= 0 ? resp.substring(colon + 1).toInt() : 0;
+      if (secs > 0) {
+        hushLevel = max((int)hubLevel, currentLevel());
+        hushUntil = (millis() + secs * 1000UL) | 1;
+      } else {
+        hushUntil = 0;                    // hub cancelled or the hush ran out
+      }
+    }
   }
   hubPostResult(code);
   http.end();
@@ -752,6 +691,7 @@ void hubTask(void*) {
     uint32_t t0 = millis();
     ensureWifi();
     readCO();
+    updateCoDose();
     readCH4();
     gasLevel = computeGasLevel();
     postToHub();
@@ -781,7 +721,6 @@ void setup() {
   Wire.begin(PIN_SDA, PIN_SCL);
 
   // Audio
-  buildAudio();
   i2s.setPins(PIN_BCLK, PIN_LRC, PIN_DIN);
   i2sOk = i2s.begin(I2S_MODE_STD, SAMPLE_RATE, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO);
   Serial.printf("[I2S] %s\n", i2sOk ? "ready" : "init failed");
@@ -808,11 +747,10 @@ void setup() {
 void loop() {
   if (!cameraOk) { delay(100); return; }
 
-  static int hitStreak = 0, clearStreak = 0, disturbStreak = 0;   // hitStreak = missed frames in a row
-  static uint32_t hitSince = 0, disturbSince = 0, occlSince = 0, motionUntil = 0;
-  static bool prevOccl[NB];
-  static bool havePrevOccl = false;
-  static uint32_t lastHitMs = 0, lastRefMs = 0, lastViewMs = 0, lastPrintMs = 0, holdUntil = 0;
+  static uint32_t lastViewMs = 0, lastPrintMs = 0, holdUntil = 0, lastRefTry = 0;
+  static uint32_t fpsT0 = 0;
+  static int fpsFrames = 0;
+  static float fps = 0;
   uint32_t now = millis();
 
   // ---- Who detects plumes: hub or this node ----
@@ -825,106 +763,34 @@ void loop() {
     bool wasDanger = (hubLevel == 2);
     holdUntil = wasDanger ? now + PLUME_HOLD_MS : 0;
     plumeLocal = wasDanger;
-    hitStreak = clearStreak = disturbStreak = 0;
-    hitSince = disturbSince = occlSince = 0; havePrevOccl = false;
+    bosAlarm = false;
     captureReference();
-    lastRefMs = lastHitMs = millis();
+    lastRefTry = millis();
   } else if (!wantLocal && localMode) {
     Serial.println("[BOS] hub back: the hub detects plumes again");
     localMode = false;
     refValid = false;
+    bosAlarm = false;
     plumeLocal = false;
   }
 
-  if (localMode && (rerefRequested || (!refValid && millis() - lastRefMs > 5000))) {
-    rerefRequested = false;
+  if (localMode && (rerefRequested || (!refValid && millis() - lastRefTry > 5000))) {
     captureReference();
-    lastRefMs = millis();
-    hitStreak = clearStreak = disturbStreak = 0;
-    hitSince = disturbSince = occlSince = 0; havePrevOccl = false;
+    lastRefTry = millis();
   }
   rerefRequested = false;
 
   camera_fb_t* fb = grabFrame();
   if (!fb) return;
   now = millis();
+  fpsFrames++;
+  if (now - fpsT0 >= 2000) { fps = fpsFrames * 1000.0f / (now - fpsT0); fpsFrames = 0; fpsT0 = now; }
 
-  static float prevScore[NB];
-  static bool havePrev = false;
-  static uint32_t frozenSince = 0;
-  int active = 0, cluster = 0;
-  float maxRatio = 0;
-  bool disturbed = false;
+  int action = BOS_OK;
   if (localMode && refValid) {
-    computeScores(fb->buf);
-
-    // Something solid moving in view? (see MAX_SHIFT_PX / MAX_BRIGHT_CHANGE)
-    static float tmp[NB];
-    int nu = 0;
-    for (int b = 0; b < NB; b++) if (blockUsable[b]) tmp[nu++] = blockBright[b];
-    float med = 0;
-    if (nu) { std::nth_element(tmp, tmp + nu / 2, tmp + nu); med = tmp[nu / 2]; }
-    int nOcc = 0, nSame = 0, nPrev = 0;
-    for (int b = 0; b < NB; b++) {
-      blockOccl[b] = blockUsable[b] &&
-                     ((blockTextured[b] && blockScore[b] > MAX_SHIFT_PX) ||   // shift is only measurable on texture
-                      fabsf(blockBright[b] - med) > MAX_BRIGHT_CHANGE);
-      if (blockOccl[b]) nOcc++;
-      if (havePrevOccl && prevOccl[b]) { nPrev++; if (blockOccl[b]) nSame++; }
-    }
-    if (nOcc >= MOTION_BLOCKS) motionUntil = now + MOTION_COOLDOWN_MS;
-    bool moving = motionUntil != 0 && (int32_t)(motionUntil - now) > 0;
-    // an object that arrived and then stayed put becomes part of the scene
-    if (nOcc >= MOTION_BLOCKS && havePrevOccl && nSame >= 0.8f * max(nOcc, nPrev)) {
-      if (!occlSince) occlSince = now ? now : 1;
-    } else occlSince = 0;
-    memcpy(prevOccl, blockOccl, sizeof(prevOccl));
-    havePrevOccl = true;
-    statMoving = moving;
-
-    for (int b = 0; b < NB; b++) {
-      blockActive[b] = false;
-      if (!blockUsable[b] || blockOccl[b]) continue;
-      float r = blockScore[b] / blockThr[b];
-      if (r > 1.0f) { active++; blockActive[b] = true; }
-      if (r > maxRatio) maxRatio = r;
-    }
-    cluster = largestCluster();
-    float frac = usableCount ? (active + nOcc) / (float)usableCount : 0;
-    disturbed = frac > GLOBAL_FRAC;
-    bool hit = !disturbed && !moving && cluster >= MIN_CLUSTER_BLOCKS;
-
-    // Is the change still moving? (see FROZEN_FLUX)
-    float flux = 0;
-    int nFlux = 0;
-    if (hit && havePrev) {
-      for (int b = 0; b < NB; b++)
-        if (blockActive[b]) { flux += fabsf(blockScore[b] - prevScore[b]) / blockThr[b]; nFlux++; }
-    }
-    memcpy(prevScore, blockScore, sizeof(prevScore));
-    havePrev = true;
-    if (nFlux && flux / nFlux < FROZEN_FLUX) { if (!frozenSince) frozenSince = now ? now : 1; }
-    else frozenSince = 0;
-
-    if (hit) {
-      if (!hitSince) hitSince = now ? now : 1;
-      hitStreak = 0; clearStreak = 0; lastHitMs = now;
-    } else {
-      clearStreak++;
-      if (++hitStreak > CONFIRM_GAP_FRAMES) hitSince = 0;
-    }
-    if (disturbed) { if (!disturbSince) disturbSince = now ? now : 1; }
-    else disturbSince = 0;
-
-    if (!plumeLocal && hitSince && now - hitSince >= CONFIRM_MS) {
-      plumeLocal = true;
-      Serial.printf(">>> PLUME DETECTED on the node (cluster %d blocks, %d active)\n", cluster, active);
-    }
+    action = bosProcess(fb->buf, now);
     bool held = holdUntil != 0 && (int32_t)(now - holdUntil) < 0;
-    if (plumeLocal && clearStreak >= CLEAR_FRAMES && !held && !moving) {
-      plumeLocal = false;
-      Serial.println("<<< plume clear");
-    }
+    plumeLocal = bosAlarm || held;
   }
 
   // Hand the untouched frame to the stream (the hub runs BOS on it)
@@ -936,52 +802,23 @@ void loop() {
     lastViewMs = now;
   }
   esp_camera_fb_return(fb);
-  statActive = active;
-  statCluster = cluster;
-  statMax = maxRatio;
 
-  // Re-reference on a change that never moves, on sustained global change, or
-  // periodically when quiet (fallback only)
-  bool heldNow = holdUntil != 0 && (int32_t)(now - holdUntil) < 0;
-  if (localMode && frozenSince && now - frozenSince > FROZEN_MS && !heldNow) {
-    Serial.println("[BOS] change has not moved for 30 s, so it is not gas (camera or object moved). Re-learning the scene.");
-    if (plumeLocal) Serial.println("<<< plume clear (scene change)");
-    plumeLocal = false;
-    captureReference();
-    lastRefMs = millis();
-    hitStreak = clearStreak = disturbStreak = 0;
-    hitSince = disturbSince = occlSince = 0; havePrevOccl = false;
-    frozenSince = 0;
-    havePrev = false;
-  } else if (localMode && occlSince && now - occlSince > STATIC_OCCLUSION_MS) {
-    Serial.println("[BOS] something was put in view and stayed. Re-learning the scene.");
+  if (localMode && action == BOS_RELEARN) {
     captureReference();   // keeps any alarm already raised
-    lastRefMs = millis();
-    hitStreak = clearStreak = disturbStreak = 0;
-    hitSince = disturbSince = occlSince = 0; havePrevOccl = false;
-    havePrev = false;
-  } else if (localMode && !plumeLocal && disturbSince && now - disturbSince > DISTURB_MS) {
-    Serial.println("[BOS] scene changed (camera moved or lighting). Re-capturing reference.");
-    captureReference();
-    lastRefMs = millis();
-    hitStreak = clearStreak = disturbStreak = 0;
-    hitSince = disturbSince = occlSince = 0; havePrevOccl = false;
-  } else if (localMode && !plumeLocal && now - lastHitMs > REREF_INTERVAL_MS && now - lastRefMs > REREF_INTERVAL_MS) {
-    captureReference();
-    lastRefMs = millis();
+    lastRefTry = millis();
   }
 
   if (now - lastPrintMs > (localMode ? 500UL : 5000UL)) {
     lastPrintMs = now;
     if (localMode) {
-      Serial.printf("[fallback] usable %d  active %d  cluster %d  maxRatio %.2f  %s%s%s\n",
-                    (int)usableCount, active, cluster, maxRatio,
-                    plumeLocal ? "PLUME" : "ok", disturbed ? "  (global change)" : "",
-                    statMoving ? "  (movement in view, not gas)" : "");
+      Serial.printf("[fallback] %.1f fps  watching %d  active %d  cluster %d (shimmer %.2f)  solid %d  masked %d  %s%s%s\n",
+                    fps, usableCount, bosStat.active, bosStat.cluster, bosStat.flicker, bosStat.solid,
+                    bosStat.masked, plumeLocal ? "PLUME" : "ok", bosStat.disturbed ? "  (global change)" : "",
+                    bosStat.moving ? "  (someone in front of the camera)" : "");
     } else {
-      Serial.printf("[hub] wifi %s  hub %s  stream clients %d  level %d\n",
+      Serial.printf("[hub] wifi %s  hub %s  stream clients %d  camera %.1f fps  level %d\n",
                     WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString().c_str() : "down",
-                    hubAlive() ? "ok" : "searching", (int)streamClients, currentLevel());
+                    hubAlive() ? "ok" : "searching", (int)streamClients, fps, currentLevel());
     }
   }
 }

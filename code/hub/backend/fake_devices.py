@@ -14,7 +14,9 @@ around 50-60 s, clear again by 75 s. Methane reports "warming" for the first 20 
   python fake_devices.py --hub localhost:8010  # Mac test port
   python fake_devices.py --no-co               # camera plumes only
   python fake_devices.py --no-plume            # gas readings only
+  python fake_devices.py --no-plume --co-hold 400   # sustained CO, no plume: GET OUT after ~4 min
   python fake_devices.py --room kitchen --no-aqi
+  python fake_devices.py --scenario hand_jet   # stream a test scene (see scenes.py), looped
 """
 import argparse
 import json
@@ -26,49 +28,27 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import cv2
-import numpy as np
 
-W, H, FPS = 240, 240, 10   # square, like the real node
-CLEAR_S, PLUME_S = 20, 8
-OPTS = argparse.Namespace(plume=True, co=True)
+import scenes
+
+FPS = 10
+OPTS = argparse.Namespace(plume=True, co=True, co_hold=None, scenario="loop")
 T0 = time.time()
-
-rng = np.random.default_rng(1)
-base = cv2.GaussianBlur(rng.integers(0, 255, (H, W)).astype(np.float32), (0, 0), 1.6)
-base = cv2.normalize(base, None, 40, 220, cv2.NORM_MINMAX)
-base[:, :60] = 128            # plain wall strip: too little texture, BOS should ignore it
-yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
 frame_lock = threading.Lock()
 latest, seq = b"", 0
 
 
-def plume_on(t):
-    return OPTS.plume and t % (CLEAR_S + PLUME_S) >= CLEAR_S
-
-
-def render(t):
-    dx = np.zeros((H, W), np.float32)
-    dy = np.zeros((H, W), np.float32)
-    if plume_on(t):
-        # rising column of warm air above (200, 230): ~0.6 px wobbling displacement
-        cx = 200 + 6 * np.sin(yy / 23 + t * 2)
-        mask = np.exp(-((xx - cx) / 22) ** 2) * (yy > 30) * (yy < 230)
-        dx = (0.6 * np.sin(yy / 7 + t * 9) * mask).astype(np.float32)
-        dy = (0.4 * np.cos(xx / 9 + t * 7) * mask).astype(np.float32)
-    img = cv2.remap(base, xx + dx, yy + dy, cv2.INTER_LINEAR)
-    img = img + rng.normal(0, 1.2, img.shape)   # sensor noise
-    return np.clip(img, 0, 255).astype(np.uint8)
-
-
 def camera_loop():
+    """Streams a scene from scenes.py, looping it (default "loop": plume every 28 s for 8 s)."""
     global latest, seq
+    scene = scenes.Scene(OPTS.scenario if OPTS.plume else "still", fps=FPS)
     was = None
     while True:
-        t = time.time() - T0
-        if plume_on(t) != was:
-            was = plume_on(t)
-            print(f"[{t:6.1f}s] fake camera scene: {'PLUME' if was else 'clear'}")
-        jpg = cv2.imencode(".jpg", render(t), [cv2.IMWRITE_JPEG_QUALITY, 92])[1].tobytes()
+        t = (time.time() - T0) % scene.duration
+        if scene.gas_on(t) != was:
+            was = scene.gas_on(t)
+            print(f"[{t:6.1f}s] fake camera ({scene.name}): {'GAS' if was else 'clear'}")
+        jpg = cv2.imencode(".jpg", scene.frame(t), [cv2.IMWRITE_JPEG_QUALITY, 92])[1].tobytes()
         with frame_lock:
             latest, seq = jpg, seq + 1
         time.sleep(1 / FPS)
@@ -111,6 +91,8 @@ def post(hub, body):
 
 
 def co_ppm(t):
+    if OPTS.co_hold is not None:
+        return max(0.0, OPTS.co_hold + random.uniform(-1, 1))
     if not OPTS.co:
         return random.uniform(0, 2)
     s = t % 90
@@ -132,8 +114,12 @@ def main():
     ap.add_argument("--no-gas", action="store_true")
     ap.add_argument("--no-plume", action="store_true", help="camera never shows a plume")
     ap.add_argument("--no-co", action="store_true", help="no CO episodes")
+    ap.add_argument("--scenario", default="loop", choices=list(scenes.SCENES),
+                    help="camera scene to stream (see scenes.py), looped")
+    ap.add_argument("--co-hold", type=float, metavar="PPM",
+                    help="hold CO steady at this level (sustained-CO test: 400 ppm reaches GET OUT in about 4 min)")
     a = ap.parse_args()
-    OPTS.plume, OPTS.co = not a.no_plume, not a.no_co
+    OPTS.plume, OPTS.co, OPTS.co_hold, OPTS.scenario = not a.no_plume, not a.no_co, a.co_hold, a.scenario
 
     stream = None
     if not a.no_gas:

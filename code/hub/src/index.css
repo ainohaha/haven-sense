@@ -890,3 +890,117 @@
   bottom: 20px;
   font-size: 14px;
 }
+
+/* ---------------------------------------------------------------- hush (dismiss) */
+.hush {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+}
+
+.home-page > .hush {
+  position: absolute;
+  top: 540px;
+  left: 18.36%;
+  width: 351px;
+}
+
+.feed-column > .hush {
+  justify-content: flex-start;
+  margin: 10px 0;
+}
+
+.hush-button {
+  min-height: 44px;
+  padding: 0 20px;
+  border: 0;
+  border-radius: 14px;
+  background: #26302a;
+  color: #fff;
+  font: inherit;
+  font-family: "Inter:Semi Bold", Inter, sans-serif;
+  font-size: 15px;
+  cursor: pointer;
+}
+
+.hush-button:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.hush-note {
+  color: #26302a;
+  font-family: "Inter:Medium", Inter, sans-serif;
+  font-size: 15px;
+}
+
+.hush-error {
+  flex-basis: 100%;
+  color: #c42621;
+  font-size: 13px;
+  text-align: center;
+}
+
+/* ---------------------------------------------------------------- sign in (phone app) */
+.login-page {
+  display: flex;
+  flex-direction: column;
+  gap: 28px;
+  max-width: 420px;
+  margin: 0 auto;
+  padding: 48px 20px;
+}
+
+.login-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.login-form label {
+  color: #7d837d;
+  font-size: 14px;
+}
+
+.login-form input {
+  min-height: 48px;
+  padding: 0 14px;
+  border: 1px solid #d9dcd3;
+  border-radius: 12px;
+  font: inherit;
+  font-size: 16px; /* 16px stops iOS zooming into the field */
+}
+
+.login-form .hush-button {
+  margin-top: 6px;
+}
+
+.login-form .hush-error {
+  text-align: left;
+}
+
+.feed-control:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+@media (max-width: 820px) {
+  .home-page {
+    overflow-x: clip; /* the dial's glow is wider than a phone screen: no sideways scrolling */
+  }
+
+  .home-page > .hush {
+    position: relative;
+    top: auto;
+    left: auto;
+    width: 100%;
+    margin: -30px 0 34px;
+  }
+
+  .hub-banner {
+    left: 12px;
+    text-align: center;
+  }
+}

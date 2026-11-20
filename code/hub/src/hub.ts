@@ -1,11 +1,14 @@
 import { useEffect, useRef, useState } from 'react'
+import { CLOUD, HUB_SILENT_S, sendCommand, useCloudData, useSession } from './cloud'
 
-// Live link to the Haven hub (backend/haven_hub.py, Flask).
-// On the Pi the hub serves this dashboard, so the hub is the page's own origin.
-// For local development point it elsewhere: VITE_HUB_URL=http://localhost:8010 pnpm dev
-//
-// Polls GET /api/state (overall + every room, metric cards already evaluated by the hub)
-// and GET /api/devices (raw per-device data: temperature, humidity, IPs) once a second.
+// Live link to the Haven hub (backend/haven_hub.py, Flask), from one of two sources:
+//  - local (the Pi's kiosk, or a browser on the HavenHub / home Wi-Fi): the hub serves this
+//    dashboard, so the hub is the page's own origin. Polls GET /api/state (overall + every
+//    room, metric cards already evaluated by the hub) and GET /api/devices once a second.
+//    For development point it elsewhere: VITE_HUB_URL=http://localhost:8010 pnpm dev
+//  - cloud (the phone app, built with VITE_SUPABASE_URL): the same JSON, which the hub
+//    uploads to Supabase every 2 s, live from anywhere (cloud.ts). No camera picture there.
+// Both give the screens the same data, so App.tsx doesn't care which one it is.
 
 export type Safety = 'clear' | 'attention' | 'danger'
 
@@ -39,6 +42,10 @@ export type HubRoom = {
   devices: HubDevice[]
   temp: number | null
   humidity: number | null
+  hushS: number // > 0: someone dismissed the alarm; the speaker is quiet this many more seconds
+  privacy: boolean // the room's camera is in privacy mode
+  cameraDevice: string | null // gas node id of the room's camera
+  cameraNote: string | null // why there is no live picture (cloud: only at home)
 }
 
 // Hub-side BOS on a gas node's camera
@@ -51,6 +58,7 @@ export type CameraInfo = {
   textured?: number // of those, blocks with enough detail for the most sensitive detection
   cluster: number
   moving?: boolean // a person or object passing in view: plumes are ignored meanwhile
+  privacy?: boolean // privacy mode: no picture is shown anywhere, detection keeps running
 }
 
 export type HubDevice = {
@@ -85,13 +93,20 @@ export type HubEvent = {
 }
 
 export type HubLink = {
+  mode: 'local' | 'cloud'
   connected: boolean
+  hubSilentS: number | null // cloud: seconds since the hub's last report when that's too long
+  cloudError: string | null
+  home: string | null
   overall: { level: Safety; label: string; headline: string } | null
   rooms: HubRoom[]
   devices: HubDevice[]
   events: HubEvent[]
-  testAlarm: (device: HubDevice, level: 0 | 1 | 2) => void
+  testAlarm: ((device: HubDevice, level: 0 | 1 | 2) => void) | null // null: only on the home network
   reref: (deviceId: string) => void
+  hush: (roomId: string) => Promise<string | null> // error text or null
+  unhush: (roomId: string) => Promise<string | null>
+  setPrivacy: (deviceId: string, on: boolean) => Promise<string | null>
 }
 
 // The six cards on the room screen, in the design's order
@@ -111,7 +126,7 @@ const LEVELS = ['clear', 'fair', 'attention', 'danger']
 const pretty = (s: string) => s.replace(/'/g, '’')
 
 type RawMetric = { key: string; label: string; sub: string; unit: string; value: number | null; level: string; status_text: string; fill: number }
-type RawRoom = { id: string; name: string; level: string; label: string; fill: number; worst_metric: string | null; stream_url: string | null; plume?: boolean; camera?: CameraInfo | null; metrics: RawMetric[] }
+type RawRoom = { id: string; name: string; level: string; label: string; fill: number; worst_metric: string | null; stream_url: string | null; plume?: boolean; camera?: (CameraInfo & { device?: string }) | null; metrics: RawMetric[]; hush_s?: number; privacy?: boolean }
 type RawState = { overall: { level: Safety; label: string; headline: string }; rooms: RawRoom[] }
 type RawDevice = { room: string; kind: string; ip: string | null; stream: string | null; streaming: number | null; local_level: number | null; sensor_ok?: boolean; mode?: string; camera?: CameraInfo | null; metrics: Record<string, number | string | null>; age_s: number }
 
@@ -131,9 +146,10 @@ function toCard(c: (typeof CARDS)[number], m: RawMetric | undefined): Metric {
   }
 }
 
-function toDevice(id: string, d: RawDevice): HubDevice {
+function toDevice(id: string, d: RawDevice, extraAge = 0): HubDevice {
+  const age = d.age_s + extraAge
   return {
-    id, kind: d.kind, room: d.room, ip: d.ip, online: d.age_s < STALE_S, age: d.age_s,
+    id, kind: d.kind, room: d.room, ip: d.ip, online: age < STALE_S, age,
     localLevel: d.local_level, sensorOk: d.sensor_ok ?? null, streamUrl: d.stream,
     streaming: d.streaming ?? 0, mode: d.mode ?? null, camera: d.camera ?? null, metrics: d.metrics ?? {},
   }
@@ -150,15 +166,23 @@ function toRoom(r: RawRoom, devices: HubDevice[]): HubRoom {
     label: r.level === 'no_device' ? 'No sensors yet' : r.label,
     fill: r.fill * 100,
     worst: r.worst_metric,
-    streamUrl: r.stream_url ? (r.stream_url.startsWith('/') ? `${HUB_URL}${r.stream_url}` : r.stream_url) : null,
+    streamUrl: CLOUD ? null : r.stream_url ? (r.stream_url.startsWith('/') ? `${HUB_URL}${r.stream_url}` : r.stream_url) : null,
+    cameraNote: CLOUD && r.camera ? 'home' : null,
     plume: !!r.plume,
     camera: r.camera ?? null,
     metrics: level === 'none' ? [] : CARDS.map((c) => toCard(c, r.metrics.find((m) => m.key === c.key))),
     devices: mine,
     temp: env ? (env.metrics.temp as number) : null,
     humidity: env && typeof env.metrics.rh === 'number' ? env.metrics.rh : null,
+    hushS: r.hush_s ?? 0,
+    privacy: !!(r.privacy ?? r.camera?.privacy),
+    cameraDevice: r.camera?.device ?? null,
   }
 }
+
+// Rooms in the hub's order (the cloud keeps one row per room, in no order)
+const ROOM_ORDER = ['main_bedroom', 'kids_bedroom', 'kitchen', 'utility_room']
+const roomRank = (id: string) => (ROOM_ORDER.includes(id) ? ROOM_ORDER.indexOf(id) : ROOM_ORDER.length)
 
 // ---- alert history, kept in this browser ----
 const EVENTS_KEY = 'haven-events'
@@ -224,10 +248,24 @@ async function getJson<T>(path: string): Promise<T> {
   return r.json()
 }
 
-export function useHubConnection(enabled = true): HubLink {
+async function hubCall(method: string, path: string, body?: unknown): Promise<string | null> {
+  try {
+    const r = await fetch(`${HUB_URL}${path}`, {
+      method, headers: body ? { 'Content-Type': 'application/json' } : undefined,
+      body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(4000),
+    })
+    if (r.ok) return null
+    const j = await r.json().catch(() => ({}))
+    return (j as { error?: string }).error ?? `hub said ${r.status}`
+  } catch {
+    return 'The hub did not answer'
+  }
+}
+
+// Local source: poll the hub
+function useLocalSource(enabled: boolean) {
   const [data, setData] = useState<{ state: RawState; devices: HubDevice[] } | null>(null)
   const [connected, setConnected] = useState(false)
-  const [events, setEvents] = useState<HubEvent[]>(loadEvents)
   const failures = useRef(0)
 
   useEffect(() => {
@@ -251,8 +289,41 @@ export function useHubConnection(enabled = true): HubLink {
       window.clearTimeout(timer)
     }
   }, [enabled])
+  return { data, connected }
+}
 
-  const rooms = data ? data.state.rooms.map((r) => toRoom(r, data.devices)) : []
+export function useHubConnection(enabled = true): HubLink {
+  const local = useLocalSource(enabled && !CLOUD)
+  const { session } = useSession()
+  const cloud = useCloudData(enabled && CLOUD ? session : null)
+  const [events, setEvents] = useState<HubEvent[]>(loadEvents)
+  const [, setTick] = useState(0)
+
+  // cloud: re-check the hub's silence even when no update arrives
+  useEffect(() => {
+    if (!CLOUD) return
+    const t = window.setInterval(() => setTick((n) => n + 1), 5000)
+    return () => window.clearInterval(t)
+  }, [])
+
+  let data: { state: RawState; devices: HubDevice[] } | null = local.data
+  let connected = local.connected
+  let hubSilentS: number | null = null
+  if (CLOUD) {
+    const r = cloud.rows
+    const silent = r.updatedAt ? Date.now() / 1000 - r.updatedAt : Infinity
+    const rooms = (r.rooms as RawRoom[]).slice().sort((a, b) => roomRank(a.id) - roomRank(b.id) || a.id.localeCompare(b.id))
+    data = r.overall
+      ? {
+          state: { overall: r.overall as RawState['overall'], rooms },
+          devices: Object.entries(r.devices as Record<string, RawDevice>).map(([id, d]) => toDevice(id, d, Math.max(0, silent))),
+        }
+      : null
+    connected = !!r.overall && silent < HUB_SILENT_S
+    hubSilentS = r.overall && silent >= HUB_SILENT_S ? silent : null
+  }
+
+  const rooms = data ? data.state.rooms.map((r) => toRoom(r, data!.devices)) : []
 
   useEffect(() => {
     if (!connected || !rooms.length) return
@@ -265,20 +336,32 @@ export function useHubConnection(enabled = true): HubLink {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [data, connected])
 
+  const home = cloud.rows.home
   return {
+    mode: CLOUD ? 'cloud' : 'local',
     connected,
+    hubSilentS,
+    cloudError: CLOUD ? cloud.error : null,
+    home,
     overall: data ? { ...data.state.overall, headline: pretty(data.state.overall.headline) } : null,
     rooms,
     devices: data?.devices ?? [],
     events,
-    // Bench test on the gas node itself: forces at least this level for 30 s
-    testAlarm: (d, level) => {
+    // Bench test on the gas node itself (forces at least this level for 30 s): needs the node's own address
+    testAlarm: CLOUD ? null : (d, level) => {
       if (d.ip) fetch(`http://${d.ip}/alarm?level=${level}`, { mode: 'no-cors' }).catch(() => {})
     },
     // Hub BOS: learn the still scene again (after moving the camera or furniture)
     reref: (id) => {
-      fetch(`${HUB_URL}/api/reref/${encodeURIComponent(id)}`, { method: 'POST' }).catch(() => {})
+      if (CLOUD) sendCommand(home, 'reref', id)
+      else fetch(`${HUB_URL}/api/reref/${encodeURIComponent(id)}`, { method: 'POST' }).catch(() => {})
     },
+    hush: (roomId) => (CLOUD ? sendCommand(home, 'hush', roomId)
+      : hubCall('POST', `/api/hush/${encodeURIComponent(roomId)}`, { by: 'hub screen' })),
+    unhush: (roomId) => (CLOUD ? sendCommand(home, 'unhush', roomId)
+      : hubCall('DELETE', `/api/hush/${encodeURIComponent(roomId)}`)),
+    setPrivacy: (deviceId, on) => (CLOUD ? sendCommand(home, 'privacy', deviceId, { on })
+      : hubCall('POST', `/api/privacy/${encodeURIComponent(deviceId)}`, { on })),
   }
 }
 
@@ -293,3 +376,5 @@ export const dayLabel = (t: number) => {
 export const ago = (s: number) => (s < 5 ? 'now' : s < 60 ? `${Math.round(s)} sec ago` : s < 3600 ? `${Math.round(s / 60)} min ago` : `${Math.round(s / 3600)} h ago`)
 
 export const duration = (s: number) => (s < 60 ? `${Math.round(s)} sec` : `${Math.round(s / 60)} min`)
+
+export const minSec = (s: number) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`
