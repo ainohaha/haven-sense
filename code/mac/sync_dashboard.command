@@ -67,7 +67,7 @@ echo "Hub, dashboard, Pi scripts and both sketches updated on the Mac."
 # ---------------------------------------------------------------- 3
 step "3/5 Building the dashboard"
 if command -v pnpm >/dev/null; then
-  (cd "$HUB" && pnpm install && pnpm build) || fail "the dashboard build failed: paste this window to Claude"
+  (cd "$HUB" && pnpm install --config.confirmModulesPurge=false && pnpm build) || fail "the dashboard build failed: paste this window to Claude"
 else
   (cd "$HUB" && npm install && npm run build) || fail "the dashboard build failed: paste this window to Claude"
 fi
