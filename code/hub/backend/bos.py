@@ -17,7 +17,7 @@ hide the background. The detector:
      Solid blocks, grown by OCCL_DILATE_PX (flow spills past an object's edge) and held for
      OCCL_DECAY_S, are left out. Everything else keeps being watched, so a lighter or spray
      next to a hand is still seen. Only an occluder covering BIG_OCCLUDER_FRAC of the view
-     (someone right in front of the camera) pauses detection, for MOTION_COOLDOWN_S.
+     (someone right in front of the camera, more than 60 %) pauses detection, for MOTION_COOLDOWN_S.
   4. A plume = a contiguous cluster of over-threshold blocks that also SHIMMERS (flicker
      above its noise). A shadow, a moved object or a bumped camera gives a steady change
      and fails this.
@@ -61,7 +61,8 @@ DEFAULTS = {
     "max_bright_change": 30,  # plain block brightness change (after global match) = solid
     "occl_dilate_px": 12,     # grow solid areas by this (flow spills past an object's edge)
     "occl_decay_s": 0.7,      # keep a block masked this long after it was last solid
-    "big_occluder_frac": 0.35,  # solid over this fraction of the view = pause detection
+    "big_occluder_frac": 0.6,   # solid over this fraction of the view = pause detection (a hand held
+                                # up close covers ~50 % and must not pause it: local masking handles it)
     "motion_cooldown_s": 1.5,
     # Plume decision
     "min_cluster_blocks": 6,  # touching active blocks for a hit
@@ -107,6 +108,7 @@ class BOSDetector:
         self.rl = None                # blocks re-measuring their noise after joining the reference
         self.masked = None
         self.plume_blocks = None
+        self.candidates = None        # blocks of clusters that look like gas (shown in the overlay)
         self.ratio_map = None
         self.last = {"usable": 0, "active": 0, "cluster": 0, "max_ratio": 0.0, "disturbed": False,
                      "moving": False, "occluded": 0, "masked": 0, "flicker": 0.0, "hit": False,
@@ -295,6 +297,7 @@ class BOSDetector:
         active = (ratio > 1.0) & usable & ~masked
         n_active = int(active.sum())
         cluster, flicker, best = 0, 0.0, None
+        candidates = np.zeros_like(active)
         if n_active:
             n, labels, stats, _ = cv2.connectedComponentsWithStats(active.astype(np.uint8), connectivity=4)
             largest = (0, 0.0)
@@ -306,12 +309,15 @@ class BOSDetector:
                 comp = labels == c
                 fk = float(fl_ratio[comp].mean())
                 largest = max(largest, (area, fk))
-                if fk >= p["cluster_flicker_min"] and (best is None or area > cluster):
-                    cluster, flicker, best = area, fk, comp
+                if fk >= p["cluster_flicker_min"]:
+                    candidates |= comp
+                    if best is None or area > cluster:
+                        cluster, flicker, best = area, fk, comp
             if best is None:
                 cluster, flicker = largest
         disturbed = n_usable > 0 and (n_active + n_solid) / n_usable > p["global_frac"]
         hit = best is not None and not disturbed and not moving
+        self.candidates = candidates if (not disturbed and not moving) else np.zeros_like(active)
 
         # ---- confirm / clear ----
         hidden = False
@@ -371,29 +377,33 @@ class BOSDetector:
 
     # ---------------------------------------------------------------
     def overlay(self, gray, scale=2):
-        """Colour frame for the dashboard: gas density as an orange haze, no boxes.
-        Areas hidden by a solid object are not painted."""
+        """Colour frame for the dashboard. Orange = what the detector treats as possible gas:
+        clusters that are over threshold AND shimmer, shaded by how far over threshold they are.
+        Normal flicker, drift and solid objects are never painted, so a quiet scene shows no
+        orange at all. Red-orange while the alarm is on."""
         img = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR).astype(np.float32)
-        unwatched = None
         if self.usable is not None and not self.usable.all():
-            unwatched = self._to_px(~self.usable, gray.shape) > 0
-            img[unwatched] *= 0.3
-        if self.phase == "run" and self.mag is not None and self.thr is not None:
+            img[self._to_px(~self.usable, gray.shape) > 0] *= 0.3
+        if (self.phase == "run" and self.mag is not None and self.thr is not None
+                and self.candidates is not None and self.candidates.any()):
             thr_px = self._to_px(self.thr, gray.shape, edge=True)
-            heat = np.clip((self.mag / thr_px - 0.5) / 1.5, 0, 1).astype(np.float32)
-            if self.masked is not None:
-                heat[self._to_px(self.masked, gray.shape) > 0] = 0
-            if unwatched is not None:
-                heat[unwatched] = 0
-            heat = cv2.GaussianBlur(heat, (0, 0), 3)
-            warm = np.array([40, 90, 230], np.float32)  # BGR orange
-            img = img * (1 - heat[..., None] * 0.75) + warm * (heat[..., None] * 0.75)
+            region = cv2.GaussianBlur(self._to_px(self.candidates, gray.shape), (0, 0), 3)
+            heat = np.clip((self.mag / thr_px - 0.7) / 1.3, 0, 1).astype(np.float32)
+            heat = cv2.GaussianBlur(heat, (0, 0), 2) * np.clip(region * 1.5, 0, 1)
+            heat = np.clip(0.35 + 0.65 * heat, 0, 1) * (region > 0.15)       # always visible where flagged
+            heat = cv2.GaussianBlur(heat.astype(np.float32), (0, 0), 2)
+            warm = np.array([30, 60, 235] if self.alarm else [40, 110, 240], np.float32)   # BGR
+            img = img * (1 - heat[..., None] * 0.7) + warm * (heat[..., None] * 0.7)
         img = np.clip(img, 0, 255).astype(np.uint8)
         img = cv2.resize(img, None, fx=scale, fy=scale, interpolation=cv2.INTER_NEAREST)
-        if self.phase == "run" and self.last.get("moving"):
-            cv2.putText(img, "Movement in view - not gas", (12, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.7,
-                        (255, 255, 255), 2, cv2.LINE_AA)
+        msg = None
         if self.phase != "run":
-            label = "Learning still scene..." if self.phase == "ref" else "Measuring noise..."
-            cv2.putText(img, label, (12, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2, cv2.LINE_AA)
+            msg = "Learning the still scene..." if self.phase == "ref" else "Measuring normal flicker..."
+        elif self.last.get("moving"):
+            msg = "Something right in front of the camera - paused"
+        elif self.last.get("disturbed"):
+            msg = "Whole view changed (camera moved?) - re-learning soon"
+        if msg:
+            cv2.putText(img, msg, (12, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 4, cv2.LINE_AA)
+            cv2.putText(img, msg, (12, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2, cv2.LINE_AA)
         return img

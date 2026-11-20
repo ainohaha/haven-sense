@@ -1004,3 +1004,22 @@
     text-align: center;
   }
 }
+
+/* ---------------------------------------------------------------- test clips (Devices page) */
+.clip-recorder {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid #edf0e9;
+}
+
+.clip-recorder .button-row {
+  flex-wrap: wrap;
+}
+
+.clip-recorder a {
+  color: #26302a;
+  text-decoration: underline;
+}

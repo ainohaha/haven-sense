@@ -781,6 +781,45 @@ def record_stop(device_id):
     return jsonify(device=device_id, recording=False, dir=rec["dir"], frames=rec["n"])
 
 
+def _clip_dirs(device_id):
+    root = os.path.join(CLIPS_DIR, device_id)
+    if "/" in device_id or device_id.startswith(".") or not os.path.isdir(root):
+        return root, []
+    return root, sorted((d for d in os.listdir(root) if os.path.isdir(os.path.join(root, d))), reverse=True)
+
+
+@app.get("/api/clips/<device_id>")
+def clips(device_id):
+    """Recorded clips for this camera, newest first (download each as /api/clips/<device>/<name>.zip)."""
+    root, names = _clip_dirs(device_id)
+    out = []
+    for name in names[:20]:
+        d = os.path.join(root, name)
+        n = sum(1 for f in os.listdir(d) if f.endswith(".jpg"))
+        out.append(dict(name=name, frames=n, finished=os.path.exists(os.path.join(d, "truth.json")),
+                        url=f"/api/clips/{device_id}/{name}.zip"))
+    return jsonify(device=device_id, clips=out)
+
+
+@app.get("/api/clips/<device_id>/<name>.zip")
+def clip_zip(device_id, name):
+    """One clip as a zip (frames + meta.jsonl + truth.json), to send for tuning."""
+    import io
+    import zipfile
+    root, names = _clip_dirs(device_id)
+    if name == "latest" and names:
+        name = names[0]
+    if name not in names:
+        return jsonify(error="no such clip"), 404
+    d = os.path.join(root, name)
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as z:   # JPEGs don't compress further
+        for f in sorted(os.listdir(d)):
+            z.write(os.path.join(d, f), f"{name}/{f}")
+    return Response(buf.getvalue(), mimetype="application/zip",
+                    headers={"Content-Disposition": f'attachment; filename="haven_{device_id}_{name}.zip"'})
+
+
 @app.get("/video/<device_id>.mjpg")
 def video(device_id):
     cam = CAMERAS.get(device_id)
