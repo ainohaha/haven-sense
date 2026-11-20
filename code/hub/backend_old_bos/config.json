@@ -1,0 +1,45 @@
+{
+  "port": 8000,
+  "rooms": ["Main bedroom", "Kid’s bedroom", "Kitchen", "Utility room"],
+  "nodes": {
+    "node01": { "room": "Kitchen", "label": "Node 01" }
+  },
+  "plume_level": "danger",
+  "sensors": {
+    "ch4_lel_per_mv": 0.02
+  },
+  "metrics": [
+    { "key": "ch4", "name": "Natural gas", "detail": "Methane · estimate", "short": "methane",
+      "unit": "% LEL", "color": "#fdd107", "max": 20, "decimals": 1,
+      "levels": [[5, "attention", "Rising"], [10, "danger", "Danger"]] },
+    { "key": "co", "name": "Carbon monoxide", "detail": "CO", "short": "CO",
+      "unit": "ppm", "color": "#fd6c04", "max": 100, "decimals": 0,
+      "levels": [[9, "fair", "Elevated"], [35, "attention", "High"], [70, "danger", "Danger"]] },
+    { "key": "co2", "name": "Stuffiness", "detail": "CO₂", "short": "CO₂",
+      "unit": "ppm", "color": "#0166f4", "max": 2500, "decimals": 0, "clear_label": "Fresh",
+      "levels": [[800, "fair", "Fair"], [1400, "fair", "Stuffy"], [2000, "attention", "Very stuffy"]] },
+    { "key": "voc", "name": "Chemical fumes", "detail": "VOC · 100 = your home’s usual", "short": "chemical fume",
+      "unit": "", "color": "#6c3123", "max": 500, "decimals": 0,
+      "levels": [[150, "fair", "Elevated"], [250, "attention", "High"]] },
+    { "key": "nox", "name": "Combustion fumes", "detail": "NOₓ · 1 = clean air", "short": "combustion fume",
+      "unit": "", "color": "#720db6", "max": 300, "decimals": 0,
+      "levels": [[20, "fair", "Elevated"], [150, "attention", "High"]] },
+    { "key": "pm25", "name": "Fine particles", "detail": "PM2.5", "short": "particle",
+      "unit": "µg/m³", "color": "#242225", "max": 75, "decimals": 0,
+      "levels": [[12.1, "fair", "Moderate"], [35.5, "attention", "Unhealthy"]] }
+  ],
+  "bos": {
+    "block_size": 16,
+    "n_ref": 16,
+    "n_noise": 30,
+    "k_sigma": 5.0,
+    "min_thresh": 0.05,
+    "min_texture": 3.0,
+    "min_cluster_blocks": 3,
+    "global_frac": 0.6,
+    "confirm_frames": 4,
+    "clear_frames": 15,
+    "disturb_frames": 20,
+    "reref_interval_s": 600
+  }
+}

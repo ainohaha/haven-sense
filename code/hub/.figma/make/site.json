@@ -1,0 +1,11 @@
+{
+  "description": "Monitor home air quality and gas safety from a central hub or phone, with clear health insights, room-level readings, and urgent alerts for residents.",
+  "robots": {
+    "index": false
+  },
+  "accessibility": {
+    "addBypassLinks": false,
+    "ignoreReducedMotion": false
+  },
+  "title": "Haven"
+}
