@@ -77,7 +77,7 @@ echo "Built: $HUB/dist"
 step "4/5 Mac -> repo (build files only the Mac has)"
 EXCL=(--exclude node_modules --exclude 'dist*' --exclude '.env*' --exclude '*.local' --exclude .DS_Store
       --exclude '*.log' --exclude backend --exclude pi --exclude .git --exclude .vite --exclude '*.zip'
-      --exclude '*.pem' --exclude '*.key')
+      --exclude '*.pem' --exclude '*.key' --exclude .gitattributes)
 # --ignore-existing: anything the repo already has stays the repo's (it is newer)
 NEW="$(rsync -a --ignore-existing --dry-run --out-format='%n' "${EXCL[@]}" "$HUB/" "$REPO/code/hub/" | grep -v '/$' || true)"
 if [ -z "$NEW" ]; then
