@@ -14,6 +14,9 @@ really in view (its "truth"), so a replay can score the detector:
   shadow_drift       a soft shadow drifting slowly across (no gas)
   bump               the camera shifts by 1 px and stays there (no gas)
   walker_plus_plume  a plume, with a person crossing in front of it partway through
+  close_hand_jet     a hand right in front of the lens (about half the view) holding a jet
+                     at its top, like holding a lighter up to the camera
+  close_hand_wave    the same close hand moving around, no gas
   still              nothing happens for 60 s
   loop               plume every 28 s for 8 s, forever (what fake_devices always did)
 
@@ -94,6 +97,12 @@ class Scene:
 
     def _hand(self, img, cx, cy):
         m = ellipse_mask(cx, cy, 25, 35)
+        tex = np.roll(np.roll(self.hand_tex, int(cx - 120), 1), int(cy - 120), 0)
+        return self._paste(img, m, tex)
+
+    def _big_hand(self, img, cx, cy):
+        # a hand and arm close to the lens: a big soft blob, partly off the bottom edge
+        m = ellipse_mask(cx, cy, 112, 165, soft=4)
         tex = np.roll(np.roll(self.hand_tex, int(cx - 120), 1), int(cy - 120), 0)
         return self._paste(img, m, tex)
 
@@ -200,6 +209,22 @@ class Scene:
             return self.base.copy()
         return np.roll(self.base, 1, axis=1)
 
+    def _close_hand_jet(self, t):
+        img = self.base.copy()
+        hx, hy = 125 + 4 * np.sin(t * 1.9), 230 + 3 * np.sin(t * 1.3)
+        if self.gas_on(t):
+            dx, dy, _ = self._jet_field(t, hx + 10, hy - 167, length=60)
+            img = self._warp(img, dx, dy)
+        if t >= 5:
+            img = self._big_hand(img, hx, hy)
+        return img
+
+    def _close_hand_wave(self, t):
+        img = self.base.copy()
+        if 10 <= t < 25:
+            img = self._big_hand(img, 120 + 45 * np.sin(1.5 * t), 225 + 15 * np.sin(2.3 * t))
+        return img
+
     def _walker_plus_plume(self, t):
         img = self.base.copy()
         if self.gas_on(t):
@@ -226,6 +251,8 @@ SCENES = {
     "shadow_drift":      dict(duration=45, gas=[], expect=dict(no_alarm=True)),
     "bump":              dict(duration=30, gas=[], expect=dict(no_alarm=True)),
     "walker_plus_plume": dict(duration=30, gas=[(10, 22)], expect=dict(alarm_within=3, hold=True, clear_within=3)),
+    "close_hand_jet":    dict(duration=30, gas=[(10, 20)], expect=dict(alarm_within=4, clear_within=3)),
+    "close_hand_wave":   dict(duration=30, gas=[], expect=dict(no_alarm=True)),
     "loop":              dict(duration=10 ** 9, gas=[], expect={}),
 }
 

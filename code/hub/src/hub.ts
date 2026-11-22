@@ -242,13 +242,15 @@ function trackEvents(prev: HubEvent[], rooms: HubRoom[], now: number): HubEvent[
 
 const HUB_URL = ((import.meta.env.VITE_HUB_URL as string | undefined) ?? window.location.origin).replace(/\/$/, '')
 
-async function getJson<T>(path: string): Promise<T> {
+export const hubHref = (path: string) => `${HUB_URL}${path}`
+
+export async function getJson<T>(path: string): Promise<T> {
   const r = await fetch(`${HUB_URL}${path}`, { signal: AbortSignal.timeout(2500), cache: 'no-store' })
   if (!r.ok) throw new Error(`${path}: ${r.status}`)
   return r.json()
 }
 
-async function hubCall(method: string, path: string, body?: unknown): Promise<string | null> {
+export async function hubCall(method: string, path: string, body?: unknown): Promise<string | null> {
   try {
     const r = await fetch(`${HUB_URL}${path}`, {
       method, headers: body ? { 'Content-Type': 'application/json' } : undefined,

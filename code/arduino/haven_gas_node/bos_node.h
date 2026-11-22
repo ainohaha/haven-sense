@@ -3,7 +3,8 @@
 //
 // A lighter version of the hub's backend/bos.py (which has optical flow, a flow-corrected
 // background match and 8 px blocks). The same ideas:
-//   - Score per block: sum|frame - ref| / sum|gradient(ref)| ~ apparent shift in px.
+//   - Score per block: sum|frame - ref| / sum|gradient(ref)| ~ apparent shift in px, after taking
+//     out the block's own brightness and contrast change (shadows, lamps, thin haze).
 //   - Solid objects (a hand, a person, a spray can) are found per block and masked WHERE
 //     THEY ARE, grown by one block and held for OCCL_DECAY_MS; the rest of the view stays
 //     watched. Detailed blocks: background match (normalised cross-correlation) below
@@ -11,7 +12,8 @@
 //     occluder over BIG_OCCLUDER_FRAC of the view pauses detection.
 //   - A plume is a cluster of over-threshold blocks that also SHIMMERS: the picture there
 //     keeps changing from frame to frame, more than that block's own noise.
-//   - Alarm when hits fill CONFIRM_FRAC of the last CONFIRM_WINDOW_MS; clear after CLEAR_MS
+//   - Alarm when hits fill CONFIRM_FRAC of the last CONFIRM_WINDOW_MS and stay in one place (a
+//     plume stays near its source; a moving shadow travels); clear after CLEAR_MS
 //     without a hit (time when the plume's area is hidden doesn't count).
 //   - Objects that stay put, or changes that never shimmer, join the reference for their
 //     blocks only, which then re-measure their noise.
@@ -42,6 +44,8 @@ const float GLOBAL_FRAC         = 0.6f;   // above this fraction active = global
 const uint32_t CONFIRM_WINDOW_MS = 2000;
 const float CONFIRM_FRAC        = 0.6f;   // share of frames with a hit in the window
 const uint32_t CLEAR_MS         = 1500;   // no hit this long = plume clear
+const float PLUME_DRIFT_BLOCKS   = 3.0f;   // a plume stays near its source: hits whose centre wanders further
+                                          // than this within the window (a moving shadow) don't confirm
 const uint32_t DISTURB_MS       = 10000;  // global change this long = camera moved: re-learn all
 // Solid objects
 const float REF_STD_MIN         = 4.0f;   // block contrast needed for the match test
@@ -50,7 +54,8 @@ const float MAX_SHIFT_PX        = 6.0f;   // block shift above this = solid obje
 const float MAX_BRIGHT_CHANGE   = 30.0f;  // plain block brightness change (after global match) = solid
 const int   OCCL_DILATE_BLOCKS  = 1;      // grow solid areas by this many blocks
 const uint32_t OCCL_DECAY_MS    = 700;    // keep a block masked this long after it was last solid
-const float BIG_OCCLUDER_FRAC   = 0.35f;  // solid over this fraction of the view = pause detection
+const float BIG_OCCLUDER_FRAC   = 0.6f;   // solid over this fraction of the view = pause detection (a hand
+                                          // held up close covers ~50 % and must not pause it)
 const uint32_t MOTION_COOLDOWN_MS = 1500;
 // Upkeep
 const uint32_t STATIC_OCCLUSION_MS = 15000;  // object that stays put this long joins the reference
@@ -71,7 +76,7 @@ uint32_t prevImgMs = 0;
 float refMean = 0;
 bool  refValid = false;
 float blockG[NB], blockThr[NB], blockFlickThr[NB], blockScore[NB], blockFlick[NB];
-float blockBright[NB], blockNcc[NB], refMeanB[NB], refVarB[NB];
+float blockBright[NB], blockNcc[NB], refMeanB[NB], refVarB[NB], blockStd[NB];
 bool  blockUsable[NB], blockTextured[NB], blockStrong[NB];
 bool  blockSolid[NB], blockMasked[NB], blockActive[NB], plumeBlocks[NB];
 uint32_t maskedUntil[NB], solidSince[NB], frozenSince[NB];
@@ -84,6 +89,7 @@ uint32_t bosLastHitMs = 0, bosMotionUntil = 0, bosDisturbSince = 0, bosLastRefMs
 const int HIST = 64;                      // sliding confirmation window (>= 2 s at 30 fps)
 uint32_t histT[HIST];
 bool  histHit[HIST];
+float histCx[HIST], histCy[HIST];       // centre of the hit cluster, in blocks
 int   histHead = 0, histLen = 0;
 
 struct BosStat {
@@ -131,11 +137,16 @@ void countBlocks() {
 // Per block: shift score, brightness change and background match against the reference
 // Brightness match: the median of the per-block brightness ratios, so a bright patch of mist
 // or a dark coat doesn't shift the whole frame (a global mean would).
+// Blocks a solid object covered in the last frame are left out: a hand covering half the view
+// would otherwise decide the median and make the whole background look changed.
 float brightnessScale(const uint8_t* img) {
   static float ratio[NB];
+  int open = 0;
+  for (int b = 0; b < NB; b++) open += blockUsable[b] && !blockMasked[b];
+  bool skipMasked = open >= NB / 5;           // enough clear background left to judge by
   int k = 0;
   for (int b = 0; b < NB; b++) {
-    if (!blockUsable[b] || refMeanB[b] < 2.0f) continue;
+    if (!blockUsable[b] || refMeanB[b] < 2.0f || (skipMasked && blockMasked[b])) continue;
     int bx = b % BX, by = b / BX;
     uint32_t s = 0;
     for (int y = by * BS; y < (by + 1) * BS; y++)
@@ -154,24 +165,35 @@ void computeScores(const uint8_t* img, uint32_t now) {
   for (int b = 0; b < NB; b++) {
     if (!blockUsable[b]) { blockScore[b] = 0; blockBright[b] = 0; blockNcc[b] = 1; blockFlick[b] = 0; continue; }
     int bx = b % BX, by = b / BX;
-    float d = 0, sd = 0, sc = 0, sc2 = 0, scr = 0, df = 0;
+    // pass 1: brightness, contrast, match with the reference, change since the last frame
+    float sd = 0, sc = 0, sc2 = 0, scr = 0, df = 0;
     for (int y = by * BS; y < (by + 1) * BS; y++) {
       int row = y * W;
       for (int x = bx * BS; x < (bx + 1) * BS; x++) {
-        float v = img[row + x] * scale, r = refPx(row + x), diff = v - r;
+        float v = img[row + x] * scale, r = refPx(row + x);
         if (havePrevImg) df += fabsf(v - prevImg[row + x] * prevScale);
-        d += fabsf(diff);
-        sd += diff;
+        sd += v - r;
         sc += v;
         sc2 += v * v;
         scr += v * r;
       }
     }
-    blockScore[b] = d / blockG[b];
-    blockFlick[b] = df / blockG[b];          // shimmer: how much the picture changed since the last frame
-    blockBright[b] = sd / n;
-    float mc = sc / n, vc = sc2 / n - mc * mc, cov = scr / n - mc * refMeanB[b];
+    float mc = sc / n, vc = std::max(sc2 / n - mc * mc, 0.0f), cov = scr / n - mc * refMeanB[b];
     blockNcc[b] = cov / sqrtf(std::max(vc * refVarB[b], 1e-6f));
+    blockStd[b] = sqrtf(vc);
+    blockBright[b] = sd / n;
+    blockFlick[b] = df / blockG[b];          // shimmer: how much the picture changed since the last frame
+    // pass 2: shift score on the block's texture alone. Its own brightness and contrast change
+    // (a shadow, a lamp, thin haze) is taken out first, so only a real shift of the pattern counts.
+    float g = sqrtf(refVarB[b]) / std::max(sqrtf(vc), 1.0f);
+    g = std::min(std::max(g, 0.5f), 2.0f);
+    float d = 0;
+    for (int y = by * BS; y < (by + 1) * BS; y++) {
+      int row = y * W;
+      for (int x = bx * BS; x < (bx + 1) * BS; x++)
+        d += fabsf((img[row + x] * scale - mc) * g - (refPx(row + x) - refMeanB[b]));
+    }
+    blockScore[b] = d / blockG[b];
   }
   if (prevImg && (!havePrevImg || now - prevImgMs >= FLICKER_LAG_MS)) {
     memcpy(prevImg, img, W * H);
@@ -198,6 +220,7 @@ bool captureReference() {
   Serial.println("[BOS] capturing reference: keep the scene still and clear of plumes...");
   refValid = false;
   havePrevImg = false;
+  memset(blockMasked, 0, sizeof(blockMasked));   // last run's mask doesn't apply to a new reference
   for (int i = 0; i < 3; i++) {                 // flush stale frames
     camera_fb_t* fb = grabFrame();
     if (fb) esp_camera_fb_return(fb);
@@ -324,9 +347,11 @@ int bosProcess(const uint8_t* img, uint32_t now) {
   if (nu) { std::nth_element(tmp, tmp + nu / 2, tmp + nu); med = tmp[nu / 2]; }
   int nSolid = 0;
   for (int b = 0; b < NB; b++) {
+    // plain block: solid if its brightness jumps or texture appears on it (a hand over a bare wall)
     blockSolid[b] = blockUsable[b] &&
                     (blockStrong[b] ? (blockNcc[b] < NCC_MIN || blockScore[b] > MAX_SHIFT_PX)
-                                    : fabsf(blockBright[b] - med) > MAX_BRIGHT_CHANGE);
+                                    : (fabsf(blockBright[b] - med) > MAX_BRIGHT_CHANGE ||
+                                       blockStd[b] > std::max(2.0f * sqrtf(refVarB[b]), REF_STD_MIN)));
     if (blockSolid[b]) {
       nSolid++;
       if (!solidSince[b]) solidSince[b] = stampMs(now);
@@ -348,7 +373,9 @@ int bosProcess(const uint8_t* img, uint32_t now) {
   float maxRatio = 0;
   for (int b = 0; b < NB; b++) {
     blockActive[b] = false;
-    if (!blockUsable[b] || blockMasked[b]) continue;
+    // a shift can only be measured where the background has detail; plain blocks are only
+    // watched for solid objects
+    if (!blockUsable[b] || blockMasked[b] || !blockStrong[b]) continue;
     float r = blockScore[b] / blockThr[b];
     if (r > 1.0f) { blockActive[b] = true; nActive++; }
     if (r > maxRatio) maxRatio = r;
@@ -398,20 +425,33 @@ int bosProcess(const uint8_t* img, uint32_t now) {
     hidden = moving || (np && nh * 2 >= np);
     if (hidden) bosLastHitMs = now;
   }
+  float cx = 0, cy = 0;
+  if (hit) {
+    int np = 0;
+    for (int b = 0; b < NB; b++) if (plumeBlocks[b]) { cx += b % BX; cy += b / BX; np++; }
+    cx /= np; cy /= np;
+  }
   histT[histHead] = now;
   histHit[histHead] = hit;
+  histCx[histHead] = cx;
+  histCy[histHead] = cy;
   histHead = (histHead + 1) % HIST;
   if (histLen < HIST) histLen++;
   int inWin = 0, hits = 0;
   uint32_t oldest = now;
+  float minX = 1e9f, maxX = -1e9f, minY = 1e9f, maxY = -1e9f;
   for (int i = 0; i < histLen; i++) {
     int k = (histHead - 1 - i + HIST) % HIST;
     if (now - histT[k] > CONFIRM_WINDOW_MS) break;
     inWin++;
-    hits += histHit[k];
     oldest = histT[k];
+    if (!histHit[k]) continue;
+    hits++;
+    minX = std::min(minX, histCx[k]); maxX = std::max(maxX, histCx[k]);
+    minY = std::min(minY, histCy[k]); maxY = std::max(maxY, histCy[k]);
   }
-  if (!bosAlarm && hit && (now - oldest) >= CONFIRM_WINDOW_MS * 9 / 10 && hits >= CONFIRM_FRAC * inWin) {
+  bool stays = hits && (maxX - minX) <= PLUME_DRIFT_BLOCKS && (maxY - minY) <= PLUME_DRIFT_BLOCKS;
+  if (!bosAlarm && hit && stays && (now - oldest) >= CONFIRM_WINDOW_MS * 9 / 10 && hits >= CONFIRM_FRAC * inWin) {
     bosAlarm = true;
     Serial.printf(">>> PLUME DETECTED on the node (cluster %d blocks)\n", bestArea);
   }

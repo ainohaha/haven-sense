@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { CLOUD, enablePush, installAppLinks, pushState, sendLoginLink, signOut, useSession, type PushState } from "./cloud";
 import {
   CARDS,
@@ -7,6 +7,9 @@ import {
   dayLabel,
   duration,
   minSec,
+  getJson,
+  hubCall,
+  hubHref,
   useHubConnection,
   type HubDevice,
   type HubEvent,
@@ -316,6 +319,16 @@ function CameraFeed({
   const [full, setFull] = useState(false);
   const src = url && plain ? `${url}?raw=1` : url;
   useEffect(() => setState("loading"), [src]);
+  // A video stream may never fire "load" (the Pi's browser doesn't for this one), so also treat
+  // the camera as live as soon as the first frame has been drawn.
+  const imgRef = useRef<HTMLImageElement>(null);
+  useEffect(() => {
+    if (!src || state !== "loading") return;
+    const t = window.setInterval(() => {
+      if ((imgRef.current?.naturalWidth ?? 0) > 0) setState("live");
+    }, 400);
+    return () => window.clearInterval(t);
+  }, [src, state]);
   useEffect(() => {
     if (!full) return;
     const onKey = (e: KeyboardEvent) => e.key === "Escape" && setFull(false);
@@ -359,7 +372,7 @@ function CameraFeed({
     <div className={`feed-image feed-image--live${full ? " feed-image--full" : ""}`}>
       {!src && <span className="feed-note">No camera in this room</span>}
       {src && state !== "error" && (
-        <img key={src} src={src} alt={`${room} camera${plain ? "" : ", with gas detection overlay"}`} onLoad={() => setState("live")} onError={() => setState("error")} />
+        <img ref={imgRef} key={src} src={src} alt={`${room} camera${plain ? "" : ", with gas detection overlay"}`} onLoad={() => setState("live")} onError={() => setState("error")} />
       )}
       {src && state === "live" && <span className="live-badge live-badge--on">{privacy ? "PRIVATE" : "LIVE"}</span>}
       {plume && <span className="plume-badge">{confirmed ? "Gas plume detected" : "Possible gas, sensors normal"}</span>}
@@ -559,6 +572,94 @@ function PhoneSettings({ home }: { home: string | null }) {
   );
 }
 
+// Test clips for tuning the gas camera: record the real scene with a lighter, a spray, someone
+// walking past or nothing at all, mark when the gas really starts and stops, then download the
+// clip and send it (bos_replay.py replays it). Only on the home network: clips stay on the hub.
+type RecordStatus = { recording: boolean; label?: string; seconds_left?: number; marks?: [number, string][] };
+type Clip = { name: string; frames: number; finished: boolean; url: string };
+const CLIP_KINDS: [string, string][] = [["lighter", "Lighter"], ["spray", "Spray"], ["walk", "Walk past"], ["still", "Still room"]];
+
+function ClipRecorder({ deviceId }: { deviceId: string }) {
+  const [status, setStatus] = useState<RecordStatus>({ recording: false });
+  const [clips, setClips] = useState<Clip[]>([]);
+  const [error, setError] = useState<string | null>(null);
+  const id = encodeURIComponent(deviceId);
+  useEffect(() => {
+    let stop = false;
+    const tick = async () => {
+      try {
+        const [st, cl] = await Promise.all([
+          getJson<RecordStatus>(`/api/record/${id}`),
+          getJson<{ clips: Clip[] }>(`/api/clips/${id}`),
+        ]);
+        if (!stop) {
+          setStatus(st);
+          setClips(cl.clips.slice(0, 3));
+        }
+      } catch {
+        /* hub busy: try again next tick */
+      }
+    };
+    tick();
+    const t = window.setInterval(tick, 1000);
+    return () => {
+      stop = true;
+      window.clearInterval(t);
+    };
+  }, [id]);
+  const call = async (method: string, path: string) => setError(await hubCall(method, path));
+  const gasOn = (status.marks ?? []).filter(([, e]) => e === "gas_on").length > (status.marks ?? []).filter(([, e]) => e === "gas_off").length;
+  return (
+    <div className="clip-recorder">
+      {status.recording ? (
+        <>
+          <span className="list-detail">
+            Recording “{status.label}” · {Math.ceil(status.seconds_left ?? 0)} s left{gasOn ? " · gas marked ON" : ""}
+          </span>
+          <span className="button-row">
+            <button type="button" className="text-button" disabled={gasOn} onClick={() => call("POST", `/api/record/${id}/mark?event=gas_on`)}>
+              Gas on now
+            </button>
+            <button type="button" className="text-button" disabled={!gasOn} onClick={() => call("POST", `/api/record/${id}/mark?event=gas_off`)}>
+              Gas off now
+            </button>
+            <button type="button" className="text-button" onClick={() => call("POST", `/api/record/${id}/stop`)}>
+              Stop
+            </button>
+          </span>
+        </>
+      ) : (
+        <>
+          <span className="list-detail">Record a 30 s test clip: keep the view still for the first 10 s, then start the gas and press “Gas on now”.</span>
+          <span className="button-row">
+            {CLIP_KINDS.map(([label, name]) => (
+              <button key={label} type="button" className="text-button" onClick={() => call("POST", `/api/record/${id}?label=${label}&seconds=30`)}>
+                {name}
+              </button>
+            ))}
+          </span>
+        </>
+      )}
+      {clips.map((c) => (
+        <span key={c.name} className="list-detail">
+          {c.name.replace(/^(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})\d{2}_/, "$3/$2 $4:$5 · ")} · {c.frames} frames
+          {c.finished ? (
+            <>
+              {" · "}
+              <a href={hubHref(c.url)} download>
+                Download
+              </a>
+            </>
+          ) : (
+            " · recording…"
+          )}
+        </span>
+      ))}
+      {error && <span className="hush-error">{error}</span>}
+    </div>
+  );
+}
+
 const LOCAL = ["clear", "attention", "danger"];
 
 function Devices({
@@ -614,6 +715,7 @@ function Devices({
                   </span>
                 ))}
               </span>
+              {testAlarm && d.kind === "gas" && d.camera && <ClipRecorder deviceId={d.id} />}
             </div>
             {d.kind === "gas" && (
               <span className="button-row">
