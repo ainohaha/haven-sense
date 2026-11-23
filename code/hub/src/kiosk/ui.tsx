@@ -268,8 +268,8 @@ export function Dropdown<T extends string | number>({
 /** "< Kitchen" back link above a page title */
 export function BackLink({ label, onClick }: { label: string; onClick: () => void }) {
   return (
-    <button onClick={onClick} className="-ml-[6px] flex h-10 items-center gap-[2px] pr-3 pl-[2px] text-[13px] leading-4 text-muted">
-      <Icon name="chevron-left" size={15} />
+    <button onClick={onClick} className="-ml-[6px] flex h-10 items-center gap-[2px] pr-3 pl-[2px] text-[15px] leading-5 text-muted">
+      <Icon name="chevron-left" size={16} />
       {label}
     </button>
   )
