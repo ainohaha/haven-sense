@@ -37,6 +37,7 @@ import logging
 import math
 import os
 import queue
+import subprocess
 import threading
 import time
 import urllib.request
@@ -46,6 +47,8 @@ import numpy as np
 from flask import Flask, Response, jsonify, request, send_from_directory
 
 from bos import BOSDetector
+import registry
+import store
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
 log = logging.getLogger("haven")
@@ -65,6 +68,9 @@ HUSH = {}               # room_id -> {"until": t, "level": alarm level when hush
 # Events (level changes, plume, hush, privacy) go to every listener, e.g. the cloud uploader.
 EVENT_LISTENERS = []
 LAST_ROOM = {}          # room_id -> (level, plume) last seen, to spot changes
+STORE = store.Store()   # local history (charts, History log); works with no internet
+EVENT_LISTENERS.append(STORE.add_event)
+CLOUD = None            # the cloud link, when ~/.haven/cloud.env exists
 
 
 def emit_event(kind, **data):
@@ -76,19 +82,20 @@ def emit_event(kind, **data):
         except Exception as e:  # a listener must never break the hub
             log.warning("event listener failed: %s", e)
 
-ROOMS = [
-    ("main_bedroom", "Main bedroom"),
-    ("kids_bedroom", "Kid's bedroom"),
-    ("kitchen", "Kitchen"),
-    ("utility_room", "Utility room"),
-]
-ROOM_NAMES = dict(ROOMS)
+def room_names():
+    """Rooms come from settings (editable on the hub): id -> name, in display order."""
+    return {r["id"]: r["name"] for r in SETTINGS["rooms"]}
+
+
+def room_cfg(room_id):
+    return next((r for r in SETTINGS["rooms"] if r["id"] == room_id), None)
 
 SEVERITY = ["clear", "fair", "attention", "danger"]
-LABELS = {
+LABELS = {                  # a room's level
     "clear": "Clear", "fair": "Fair", "attention": "Needs attention", "danger": "Danger",
     "offline": "Offline", "warming": "Warming up", "no_device": "No sensor",
 }
+METRIC_LABELS = {**LABELS, "attention": "Elevated"}   # one sensor's level (the design's scale)
 ALARM_FROM_LEVEL = {"clear": 0, "fair": 0, "attention": 1, "danger": 2}
 
 # ---------------------------------------------------------------------------
@@ -102,20 +109,22 @@ METRICS = {
     "ch4_ratio": dict(label="Natural gas", short="gas", sub="Methane, relative to clean-air baseline",
                       unit="x baseline", fair=1.2, attention=1.5, danger=2.0,       # PLACEHOLDER
                       scale=(1.0, 3.0), alarms=True),
+    # The design system's one four-level scale (Clear / Fair / Elevated / Danger; "attention"
+    # here = Elevated). Sources as listed there.
     "co": dict(label="Carbon monoxide", short="CO", sub="CO", unit="ppm",
-               fair=None, attention=30, danger=70,                                   # UL 2034 points
+               fair=9, attention=35, danger=70,                     # EPA 8-hr 9 / 1-hr 35, UL 2034 alarm 70
                scale=(0, 150), alarms=True),
     "co2": dict(label="Stuffiness", short="CO2", sub="CO2", unit="ppm",
-                fair=1000, attention=1500, danger=5000,                              # PLACEHOLDER
+                fair=800, attention=1000, danger=2000,              # ASHRAE 62.1 guidance
                 scale=(400, 2000), alarms=True),
     "voc": dict(label="Chemical fumes", short="chemical fume", sub="VOC index, 100 = your home's usual",
-                unit="", fair=200, attention=250, danger=350,                        # vendor interpretation
+                unit="", fair=150, attention=250, danger=400,       # Sensirion VOC Index
                 scale=(0, 500), alarms=True),
     "nox": dict(label="Combustion fumes", short="combustion fume", sub="NOx index", unit="",
-                fair=20, attention=50, danger=150,                                   # PLACEHOLDER
-                scale=(0, 250), alarms=True),
+                fair=20, attention=150, danger=300,                 # Sensirion NOx Index
+                scale=(0, 350), alarms=True),
     "pm25": dict(label="Fine particles", short="particle", sub="PM2.5", unit="ug/m3",
-                 fair=9.1, attention=35.5, danger=55.5,                              # EPA AQI breakpoints
+                 fair=9, attention=35, danger=55,                   # US EPA AQI (2024)
                  scale=(0, 75), alarms=True),
 }
 
@@ -170,17 +179,22 @@ def placeholder_jpeg(text):
 # Settings that survive a restart (privacy mode per camera, ...)
 # ---------------------------------------------------------------------------
 SETTINGS_PATH = os.path.expanduser(os.environ.get("HAVEN_SETTINGS", "~/.haven/settings.json"))
-SETTINGS = {"privacy": {}}
+SETTINGS = registry.merged(registry.DEFAULTS, {})
 
 
 def load_settings():
+    raw = {}
     try:
         with open(SETTINGS_PATH) as f:
-            SETTINGS.update(json.load(f))
+            raw = json.load(f)
     except FileNotFoundError:
         pass
     except Exception as e:
         log.warning("settings: could not read %s (%s), using defaults", SETTINGS_PATH, e)
+    SETTINGS.clear()
+    SETTINGS.update(registry.merged(registry.DEFAULTS, raw))
+    for r in SETTINGS["rooms"]:
+        r.setdefault("code", registry.bird_code(r["name"], [x for x in SETTINGS["rooms"] if "code" in x]))
 
 
 def save_settings():
@@ -451,10 +465,13 @@ def clean_metrics(raw):
 
 def room_state(room_id, now):
     devs = [(dev_id, d) for dev_id, d in DEVICES.items() if d.get("room") == room_id]
-    state = dict(id=room_id, name=ROOM_NAMES.get(room_id, room_id), level="no_device",
+    cfg = room_cfg(room_id) or {}
+    state = dict(id=room_id, name=cfg.get("name", room_id), icon=cfg.get("icon", "home"),
+                 code=cfg.get("code"), level="no_device",
                  label=LABELS["no_device"], alarm=0, fill=0.0, degraded=False,
                  stream_url=None, streaming=False, camera=None, plume=False, metrics=[],
-                 worst_metric=None, co_exposure=0.0, privacy=False)
+                 worst_metric=None, co_exposure=0.0, privacy=False, hush_s=0,
+                 last_seen=max((d.get("last_seen", 0) for _, d in devs), default=None))
     if not devs:
         return state
 
@@ -505,7 +522,7 @@ def room_state(room_id, now):
                 if m["alarms"]:
                     alarm = max(alarm, ALARM_FROM_LEVEL[lvl])
                 fill = max(fill, card["fill"])
-            card["status_text"] = LABELS[card["level"]]
+            card["status_text"] = METRIC_LABELS[card["level"]]
             state["metrics"].append(card)
 
     confirmed = SEVERITY.index(confirm_level) >= SEVERITY.index(CONFIRM_AT)
@@ -577,6 +594,21 @@ def ingest():
     now = time.time()
     with LOCK:
         dev = DEVICES.setdefault(dev_id, {"ema": {}})
+        reg = SETTINGS["devices"].get(dev_id)
+        if reg is None and room in room_names():
+            # a bird already set up for a known room (flashed with that ROOM_ID): take it on
+            reg = SETTINGS["devices"][dev_id] = {"room": room, "installed": now}
+            save_settings()
+        if reg is None or reg.get("removed"):
+            # new bird waiting for Add bird, or one that was removed: seen, not monitored
+            dev.update(kind=d.get("kind"), ip=d.get("ip") or request.remote_addr, room=None,
+                       posted_room=room, rssi=d.get("rssi"), fw=d.get("fw"), last_seen=now,
+                       unassigned=reg is None, removed=bool(reg and reg.get("removed")),
+                       metrics=clean_metrics(d.get("metrics") or {}))
+            return jsonify(alarm=0, hush_s=0, vol=SETTINGS["alerts"]["volume"], quiet=False)
+        room = reg["room"]
+        dev.pop("unassigned", None)
+        dev.pop("removed", None)
         metrics = clean_metrics(d.get("metrics") or {})
         pm = metrics.get("pm25")
         if isinstance(pm, (int, float)):
@@ -589,13 +621,19 @@ def ingest():
                    stream=d.get("stream"), streaming=d.get("streaming"),
                    local_level=d.get("local_level"), sensor_ok=d.get("sensor_ok"),
                    mode=d.get("mode"), bos_usable=d.get("bos_usable"),
+                   rssi=d.get("rssi"), fw=d.get("fw"), posted_room=d.get("room"),
                    metrics=metrics, last_seen=now)
+        STORE.add_reading(dev_id, room, metrics, now)
         if d.get("stream"):
             cam = CAMERAS.get(dev_id) or CAMERAS.setdefault(dev_id, Camera(dev_id))
             cam.url = d["stream"]
         rs = room_state(room, now)
         track_room(rs)
-    return jsonify(alarm=rs["alarm"], hush_s=rs["hush_s"])
+    # Quiet hours: Elevated alerts wait until morning (speaker quiet, light still on);
+    # Danger always sounds.
+    quiet = registry.quiet_now(SETTINGS, now)
+    hush_s = max(rs["hush_s"], quiet) if (quiet and rs["alarm"] == 1) else rs["hush_s"]
+    return jsonify(alarm=rs["alarm"], hush_s=hush_s, vol=SETTINGS["alerts"]["volume"], quiet=bool(quiet))
 
 
 def track_room(rs):
@@ -634,7 +672,7 @@ def unhush_room(room_id, by="hub screen"):
 @app.route("/api/hush/<room_id>", methods=["POST", "DELETE"])
 def hush(room_id):
     """POST: dismiss the room's alarm sound for HUSH_S. DELETE: sound again now."""
-    if room_id not in ROOM_NAMES and not any(d.get("room") == room_id for d in DEVICES.values()):
+    if room_id not in room_names() and not any(d.get("room") == room_id for d in DEVICES.values()):
         return jsonify(error="unknown room"), 404
     if request.method == "DELETE":
         return jsonify(room=room_id, hushed=False, cancelled=unhush_room(room_id))
@@ -645,13 +683,18 @@ def hush(room_id):
 
 def build_state(now):
     """Everything the dashboard home screen needs (caller holds LOCK)."""
-    rooms = [room_state(rid, now) for rid, _ in ROOMS]
-    known = {rid for rid, _ in ROOMS}
-    rooms += [room_state(r, now) for r in {d.get("room") for d in DEVICES.values()} - known]
+    names = room_names()
+    rooms = [room_state(rid, now) for rid in names]
+    rooms += [room_state(r, now) for r in {d.get("room") for d in DEVICES.values() if d.get("room")} - set(names)]
     for r in rooms:
         if r["level"] != "no_device":
             track_room(r)    # also catches a room going offline (no posts to notice it)
-    return dict(overall=overall_state(rooms), rooms=rooms, time=now)
+    with_birds = [r for r in rooms if r["level"] != "no_device"]
+    overall = overall_state(rooms)
+    overall.update(total_birds=len(with_birds),
+                   active_birds=sum(1 for r in with_birds if r["level"] != "offline"),
+                   quiet_s=registry.quiet_now(SETTINGS, now))
+    return dict(overall=overall, rooms=rooms, time=now)
 
 
 def build_devices(now):
@@ -820,6 +863,244 @@ def clip_zip(device_id, name):
                     headers={"Content-Disposition": f'attachment; filename="haven_{device_id}_{name}.zip"'})
 
 
+# ---------------------------------------------------------------------------
+# Hub screens: history, events, settings, rooms & birds, hub status
+# ---------------------------------------------------------------------------
+HUB_VERSION = "2.5.0"
+
+
+@app.get("/api/hub")
+def hub_info():
+    return jsonify(version=HUB_VERSION, **SETTINGS["hub"], **registry.hub_status(CLOUD))
+
+
+@app.route("/api/settings", methods=["GET", "POST"])
+def settings_api():
+    """GET everything the Settings pages show; POST a partial update, e.g. {"alerts": {"volume": 60}}."""
+    if request.method == "POST":
+        with LOCK:
+            registry.patch(SETTINGS, request.get_json(force=True, silent=True) or {})
+            save_settings()
+        emit_event("settings", sections=sorted((request.get_json(silent=True) or {}).keys()))
+    keys = ("alerts", "display", "sharing", "network", "software", "hub")
+    return jsonify({k: SETTINGS[k] for k in keys})
+
+
+def _span():
+    now = time.time()
+    try:
+        until = float(request.args.get("until", now))
+        since = float(request.args["since"]) if "since" in request.args else until - float(request.args.get("hours", 24)) * 3600
+    except ValueError:
+        since, until = now - 86400, now
+    return since, until
+
+
+@app.get("/api/history")
+def history_api():
+    """One metric in one room over time: ?room=kitchen&metric=co&hours=24 (bucketed, gaps marked)."""
+    room, metric = request.args.get("room"), request.args.get("metric")
+    if metric not in METRICS or not room:
+        return jsonify(error="room and metric (one of %s) are required" % ", ".join(METRICS)), 400
+    since, until = _span()
+    out = STORE.history(room, metric, since, until, buckets=int(request.args.get("buckets", 180)))
+    m = METRICS[metric]
+    return jsonify(room=room, metric=metric, since=since, until=until, unit=m["unit"],
+                   thresholds={"fair": m["fair"], "elevated": m["attention"], "danger": m["danger"]}, **out)
+
+
+@app.get("/api/events")
+def events_api():
+    """The History log: ?hours=168 (newest first)."""
+    since, until = _span()
+    return jsonify(events=STORE.events(since, until, limit=int(request.args.get("limit", 500))))
+
+
+def _bird(room, now):
+    """A room's bird for the Birds screens: its devices, health, sensors and maintenance."""
+    regs = {d: r for d, r in SETTINGS["devices"].items() if r.get("room") == room["id"] and not r.get("removed")}
+    devs = [(d, DEVICES.get(d, {})) for d in regs]
+    live = [(d, v) for d, v in devs if now - v.get("last_seen", 0) < STALE_S]
+    rssis = [v["rssi"] for _, v in live if isinstance(v.get("rssi"), (int, float))]
+    rssi = min(rssis) if rssis else None
+    bars = None if rssi is None else (4 if rssi > -60 else 3 if rssi > -67 else 2 if rssi > -75 else 1)
+    installed = min((r.get("installed", now) for r in regs.values()), default=None)
+    sensors, due = [], 0
+    for key, label, chem in registry.SENSORS:
+        owner = next((d for d, v in devs if key in v.get("metrics", {})), None)
+        cal = max((r.get("calibrated", {}).get(key, 0) for r in regs.values()), default=0) or installed
+        is_due = bool(cal and now - cal > registry.CALIBRATION_DAYS * 86400)
+        due += is_due
+        sensors.append(dict(key=key, label=label, chem=chem, device=owner, calibrated=cal, due=is_due))
+    status = ("offline" if not live else "weak" if bars is not None and bars <= 1
+              else "calibration_due" if due else "online")
+    selftest = max((r.get("selftest") or {} for r in regs.values()), key=lambda x: x.get("ts", 0), default={})
+    return dict(room=room["id"], name=room["name"], icon=room.get("icon", "home"), code=room.get("code"),
+                status=status, devices=[dict(id=d, kind=v.get("kind"), online=(d, v) in live, ip=v.get("ip"),
+                                             fw=v.get("fw"), rssi=v.get("rssi"), last_seen=v.get("last_seen"))
+                                        for d, v in devs],
+                rssi=rssi, bars=bars, battery=None, firmware=next((v.get("fw") for _, v in live if v.get("fw")), None),
+                installed=installed, last_offline=STORE.last_offline(room["id"]), last_selftest=selftest.get("ts"),
+                selftest=selftest, sensors=sensors)
+
+
+@app.get("/api/birds")
+def birds_api():
+    now = time.time()
+    with LOCK:
+        birds = [_bird(r, now) for r in SETTINGS["rooms"]]
+    return jsonify(birds=birds, icons=registry.ROOM_ICONS)
+
+
+@app.get("/api/birds/discover")
+def birds_discover():
+    """New birds talking to the hub that aren't set up yet (Add bird, step 2)."""
+    now = time.time()
+    with LOCK:
+        found = [dict(id=d, kind=v.get("kind"), rssi=v.get("rssi"), seen_s=round(now - v.get("last_seen", 0)),
+                      posted_room=v.get("posted_room"))
+                 for d, v in DEVICES.items() if v.get("unassigned") and now - v.get("last_seen", 0) < 60]
+    return jsonify(found=found)
+
+
+@app.post("/api/birds")
+def bird_add():
+    """Add bird, step 3: {devices: [ids], name, icon} puts those birds in a new room
+    (or {room: id} for an existing one). Without devices, takes every bird found."""
+    d = request.get_json(force=True, silent=True) or {}
+    now = time.time()
+    with LOCK:
+        ids = d.get("devices") or [k for k, v in DEVICES.items() if v.get("unassigned")]
+        if not ids:
+            return jsonify(error="no new bird found"), 409
+        room_id = d.get("room")
+        if not room_id:
+            name = (d.get("name") or "").strip()[:40]
+            if not name:
+                return jsonify(error="name the room"), 400
+            room_id = registry.slug(name, set(room_names()))
+            room = {"id": room_id, "name": name, "icon": d.get("icon") if d.get("icon") in registry.ROOM_ICONS else "home"}
+            room["code"] = registry.bird_code(name, SETTINGS["rooms"])
+            SETTINGS["rooms"].append(room)
+        elif room_id not in room_names():
+            return jsonify(error="unknown room"), 404
+        for dev_id in ids:
+            SETTINGS["devices"][dev_id] = {"room": room_id, "installed": now}
+            DEVICES.get(dev_id, {}).pop("unassigned", None)
+        save_settings()
+    emit_event("bird_added", room=room_id, room_name=room_names()[room_id], devices=ids)
+    return jsonify(room=room_id, devices=ids)
+
+
+@app.route("/api/rooms/<room_id>", methods=["PATCH"])
+def room_edit(room_id):
+    """Rename a room or change its icon: {name, icon}."""
+    d = request.get_json(force=True, silent=True) or {}
+    with LOCK:
+        room = room_cfg(room_id)
+        if not room:
+            return jsonify(error="unknown room"), 404
+        if (d.get("name") or "").strip():
+            room["name"] = d["name"].strip()[:40]
+        if d.get("icon") in registry.ROOM_ICONS:
+            room["icon"] = d["icon"]
+        save_settings()
+    emit_event("room_renamed", room=room_id, room_name=room["name"])
+    return jsonify(room)
+
+
+@app.delete("/api/birds/<room_id>")
+def bird_remove(room_id):
+    """Remove a room's bird: it stops being monitored; its readings stay in History."""
+    with LOCK:
+        room = room_cfg(room_id)
+        if not room:
+            return jsonify(error="unknown room"), 404
+        for dev_id, reg in SETTINGS["devices"].items():
+            if reg.get("room") == room_id:
+                reg["removed"] = time.time()
+                if dev_id in DEVICES:
+                    DEVICES[dev_id]["room"] = None
+                    DEVICES[dev_id]["removed"] = True
+        SETTINGS["rooms"] = [r for r in SETTINGS["rooms"] if r["id"] != room_id]
+        HUSH.pop(room_id, None)
+        save_settings()
+    emit_event("bird_removed", room=room_id, room_name=room["name"])
+    return jsonify(removed=room_id)
+
+
+def _chirp(ip):
+    try:
+        urllib.request.urlopen(f"http://{ip}/song?name=attention", timeout=1.5).read()
+    except Exception:
+        pass
+
+
+@app.post("/api/birds/<room_id>/selftest")
+def bird_selftest(room_id):
+    """Check every sensor of the room's bird: reporting a live, valid reading, and calibration.
+    The gas node also plays its Attention song once (the alarm may chirp)."""
+    now = time.time()
+    with LOCK:
+        room = room_cfg(room_id)
+        if not room:
+            return jsonify(error="unknown room"), 404
+        bird = _bird(room, now)
+        results = []
+        for s in bird["sensors"]:
+            dev = DEVICES.get(s["device"] or "", {})
+            val = dev.get("metrics", {}).get(s["key"])
+            live = now - dev.get("last_seen", 0) < STALE_S
+            if not live or val is None:
+                res = "no_reading"
+            elif val == "warming":
+                res = "warming"
+            elif s["due"]:
+                res = "needs_calibration"
+            else:
+                res = "passed"
+            results.append(dict(key=s["key"], label=s["label"], result=res))
+        record = {"ts": now, "results": results,
+                  "passed": sum(r["result"] == "passed" for r in results), "total": len(results)}
+        for reg in SETTINGS["devices"].values():
+            if reg.get("room") == room_id and not reg.get("removed"):
+                reg["selftest"] = record
+        save_settings()
+        gas_ips = [d["ip"] for d in bird["devices"] if d["kind"] == "gas" and d["online"] and d["ip"]]
+    for ip in gas_ips:
+        threading.Thread(target=_chirp, args=(ip,), daemon=True).start()
+    emit_event("selftest", room=room_id, room_name=room["name"], passed=record["passed"], total=record["total"])
+    return jsonify(record)
+
+
+@app.post("/api/birds/<room_id>/calibrate")
+def bird_calibrate(room_id):
+    """Record a calibration for the room's sensors: {metrics: [...]} (default: all)."""
+    d = request.get_json(force=True, silent=True) or {}
+    keys = d.get("metrics") or [k for k, _, _ in registry.SENSORS]
+    now = time.time()
+    with LOCK:
+        if not room_cfg(room_id):
+            return jsonify(error="unknown room"), 404
+        for reg in SETTINGS["devices"].values():
+            if reg.get("room") == room_id and not reg.get("removed"):
+                reg.setdefault("calibrated", {}).update({k: now for k in keys})
+        save_settings()
+    emit_event("calibrated", room=room_id, room_name=room_names().get(room_id), metrics=keys)
+    return jsonify(calibrated=keys, ts=now)
+
+
+@app.post("/api/system/restart")
+def system_restart():
+    """Restart the Pi (needs passwordless sudo for reboot, as set up by pi/setup.sh)."""
+    emit_event("hub_restart")
+    try:
+        subprocess.Popen(["sudo", "-n", "/sbin/reboot"])
+    except Exception as e:
+        return jsonify(error=str(e)), 500
+    return jsonify(restarting=True)
+
+
 @app.get("/video/<device_id>.mjpg")
 def video(device_id):
     cam = CAMERAS.get(device_id)
@@ -871,6 +1152,6 @@ def dashboard():
 
 if __name__ == "__main__":
     import cloud   # Supabase uploader: off unless ~/.haven/cloud.env exists (see code/cloud/README.md)
-    cloud.start(snapshot, apply_command, EVENT_LISTENERS)
+    CLOUD = cloud.start(snapshot, apply_command, EVENT_LISTENERS)
     # HAVEN_PORT lets you test on a Mac, where port 5000 belongs to AirPlay Receiver
     app.run(host="0.0.0.0", port=int(os.environ.get("HAVEN_PORT", 5000)), threaded=True)
