@@ -195,6 +195,7 @@ def load_settings():
     SETTINGS.update(registry.merged(registry.DEFAULTS, raw))
     for r in SETTINGS["rooms"]:
         r.setdefault("code", registry.bird_code(r["name"], [x for x in SETTINGS["rooms"] if "code" in x]))
+    registry.set_backlight(SETTINGS["display"].get("brightness", 70))
 
 
 def save_settings():
@@ -888,10 +889,13 @@ def settings_api():
     """GET everything the Settings pages show; POST a partial update, e.g. {"alerts": {"volume": 60}}."""
     if request.method == "POST":
         with LOCK:
-            registry.patch(SETTINGS, request.get_json(force=True, silent=True) or {})
+            changes = request.get_json(force=True, silent=True) or {}
+            registry.patch(SETTINGS, changes)
             save_settings()
+        if isinstance(changes.get("display"), dict) and "brightness" in changes["display"]:
+            registry.set_backlight(SETTINGS["display"]["brightness"])
         emit_event("settings", sections=sorted((request.get_json(silent=True) or {}).keys()))
-    keys = ("alerts", "display", "sharing", "network", "software", "hub")
+    keys = ("rooms", "alerts", "display", "sharing", "network", "software", "hub")
     return jsonify({k: SETTINGS[k] for k in keys})
 
 

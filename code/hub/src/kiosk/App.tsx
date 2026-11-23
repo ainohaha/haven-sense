@@ -83,15 +83,19 @@ export default function KioskApp() {
     for (const r of danger) inDanger.current.set(r.id, alertGas(r))
     for (const [id, gas] of inDanger.current) {
       if (nowIds.has(id)) continue
+      // Out of Danger: a new Danger later shows the alert screen again
+      setDismissed((d) => {
+        if (!d.has(id)) return d
+        const n = new Set(d)
+        n.delete(id)
+        return n
+      })
       const r = link.rooms.find((x) => x.id === id)
-      if (r && r.level !== 'unknown') {
+      if (!r) inDanger.current.delete(id)
+      else if (r.level === 'clear') {   // Fair still has some gas: wait for Clear before saying it is safe
+        // back to normal (often via Attention first): show the all-clear screen once
         inDanger.current.delete(id)
-        if (r.level === 'clear' || r.level === 'fair') setCleared({ room: id, gas, since: Date.now() / 1000 })
-        setDismissed((d) => {
-          const n = new Set(d)
-          n.delete(id)
-          return n
-        })
+        setCleared({ room: id, gas, since: Date.now() / 1000 })
       }
     }
     if (danger.length) setCleared(null)
@@ -171,12 +175,11 @@ export default function KioskApp() {
       )
   }
 
-  const brightness = display ? 0.55 + 0.45 * (display.brightness / 100) : 1
   return (
     <div className="flex h-full w-full items-center justify-center overflow-hidden bg-[#e6e8e3]">
       <div
         className="relative shrink-0 overflow-hidden bg-bg"
-        style={{ width: W, height: H, transform: `scale(${scale})`, filter: alerting || brightness >= 0.999 ? undefined : `brightness(${brightness})` }}
+        style={{ width: W, height: H, transform: `scale(${scale})` }}
         onPointerDownCapture={touched}
       >
         <div className="flex h-full w-full">

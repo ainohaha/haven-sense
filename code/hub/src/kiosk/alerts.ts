@@ -27,7 +27,7 @@ export const GAS_TEXT: Record<AlertGas, { name: string; detected: string; normal
     normal: 'Carbon monoxide normal',
     steps: ['Get everyone outside to fresh air now', 'Headache, dizziness or nausea? Call 911', 'Don’t go back in until the hub says it’s clear'],
     silenced: ['Get everyone outside to fresh air now', 'Headache, dizziness or nausea? Call 911', 'Don’t go back in until the hub says it’s clear'],
-    after: (room) => ['It’s safe to go back inside', `Open windows to air out the ${room.toLowerCase()}`, 'Have heaters and gas appliances checked before using them'],
+    after: (room) => ['It’s safe to go back inside', `Open windows to air out the ${room.toLowerCase()}`, 'Have heaters and gas appliances checked'],
   },
   gas: {
     name: 'Gas',
@@ -35,7 +35,7 @@ export const GAS_TEXT: Record<AlertGas, { name: string; detected: string; normal
     normal: 'Air back to normal',
     steps: ['Leave the house now', 'Don’t use switches, flames or phones indoors', 'Call 911 or your gas utility from outside'],
     silenced: ['Leave the house now with everyone inside', 'Don’t use switches, flames or phones indoors', 'Call 911 or your gas utility from outside'],
-    after: (room) => ['It’s safe to go back inside', `Open windows to air out the ${room.toLowerCase()}`, 'Have gas appliances checked before using them again'],
+    after: (room) => ['It’s safe to go back inside', `Open windows to air out the ${room.toLowerCase()}`, 'Have gas appliances checked before using them'],
   },
 }
 

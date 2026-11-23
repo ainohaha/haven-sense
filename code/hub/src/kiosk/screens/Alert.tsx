@@ -120,7 +120,7 @@ export function BackToNormal({
           </p>
         </div>
         <div className="flex flex-col gap-[6px] pt-[18px] text-white">
-          <p className="text-[48px] leading-[54px] font-bold tracking-[-1.2px] whitespace-nowrap">{g.normal}</p>
+          <p className={`text-[48px] leading-[54px] font-bold tracking-[-1.2px] ${g.normal.length > 18 ? 'w-[426px]' : 'whitespace-nowrap'}`}>{g.normal}</p>
           <p className="text-[17px] leading-5 whitespace-nowrap opacity-80">{reading}</p>
         </div>
         <Steps items={g.after(room.name)} />

@@ -115,6 +115,24 @@ def quiet_now(settings, now=None):
     return mins * 60 - lt.tm_sec
 
 
+# ---------------------------------------------------------------- screen backlight
+def set_backlight(percent):
+    """Set the touchscreen's backlight (Settings > Display > Brightness). Returns True if done.
+    Needs write access to /sys/class/backlight/*/brightness (udev rule in START_HERE)."""
+    import glob
+    done = False
+    for d in glob.glob("/sys/class/backlight/*"):
+        try:
+            mx = int(open(f"{d}/max_brightness").read().strip())
+            val = max(1, round(mx * max(5, min(100, percent)) / 100))   # never fully dark
+            with open(f"{d}/brightness", "w") as f:
+                f.write(str(val))
+            done = True
+        except (OSError, ValueError):
+            pass
+    return done
+
+
 # ---------------------------------------------------------------- hub status
 _status = {"t": 0, "value": None}
 _status_lock = threading.Lock()
