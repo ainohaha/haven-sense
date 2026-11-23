@@ -1,5 +1,6 @@
+import "./phone.css";
 import { useEffect, useRef, useState } from "react";
-import { CLOUD, enablePush, installAppLinks, pushState, sendLoginLink, signOut, useSession, type PushState } from "./cloud";
+import { CLOUD, enablePush, installAppLinks, pushState, sendLoginLink, signOut, useSession, type PushState } from "../cloud";
 import {
   CARDS,
   ago,
@@ -17,7 +18,7 @@ import {
   type Level,
   type Metric,
   type Safety,
-} from "./hub";
+} from "../hub";
 
 // Screens from the "Home Air Quality Monitor" Figma Make design, driven by the Haven hub.
 // Live data comes from backend/haven_hub.py (polled by hub.ts). Open with ?demo to show
@@ -772,6 +773,7 @@ function demoRooms(s: Safety): HubRoom[] {
       id, name, level: here ? level : "clear", label: { clear: "Clear", attention: "Needs attention", danger: "Danger" }[here ? s : "clear"],
       fill: 0, worst: here && s !== "clear" ? "co" : null, streamUrl: null, plume: false, camera: null, metrics: here ? metrics : [], devices: [],
       temp: here ? 21.5 : null, humidity: here ? 42 : null, hushS: 0, privacy: false, cameraDevice: null, cameraNote: null,
+      icon: "home", code: null, lastSeen: null, alertSince: null, hushAt: null, hushBy: null, confirmedBy: null, coExposure: 0,
     };
   });
 }

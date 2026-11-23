@@ -558,6 +558,7 @@ def room_state(room_id, now):
             emit_event("hush_end", room=room_id, reason=why)
         else:
             state["hush_s"] = int(hush["until"] - now)
+            state["hush_at"], state["hush_by"] = hush.get("at"), hush.get("by")
     state.setdefault("hush_s", 0)
     return state
 
@@ -636,10 +637,18 @@ def ingest():
     return jsonify(alarm=rs["alarm"], hush_s=hush_s, vol=SETTINGS["alerts"]["volume"], quiet=bool(quiet))
 
 
+ALERT_SINCE = {}       # room -> when its current Elevated / Danger stretch began
+
+
 def track_room(rs):
     """Emit an event when a room's level or plume state changes (caller holds LOCK)."""
     prev = LAST_ROOM.get(rs["id"])
     cur = (rs["level"], bool(rs["plume"]))
+    if rs["level"] in ("attention", "danger"):
+        ALERT_SINCE.setdefault(rs["id"], time.time())
+    elif rs["level"] != "offline":
+        ALERT_SINCE.pop(rs["id"], None)
+    rs["alert_since"] = ALERT_SINCE.get(rs["id"])
     LAST_ROOM[rs["id"]] = cur
     if prev is None or prev == cur:
         return
@@ -656,7 +665,7 @@ def hush_room(room_id, by="hub screen"):
         rs = room_state(room_id, time.time())
         if rs["alarm"] == 0:
             return False, "nothing to hush: the room is not alarming"
-        HUSH[room_id] = dict(until=time.time() + HUSH_S, level=rs["alarm"], by=by)
+        HUSH[room_id] = dict(until=time.time() + HUSH_S, level=rs["alarm"], by=by, at=time.time())
     emit_event("hush", room=room_id, room_name=rs["name"], level=rs["level"], seconds=HUSH_S, by=by)
     return True, f"hushed for {HUSH_S // 60} min"
 
@@ -1088,6 +1097,16 @@ def bird_calibrate(room_id):
         save_settings()
     emit_event("calibrated", room=room_id, room_name=room_names().get(room_id), metrics=keys)
     return jsonify(calibrated=keys, ts=now)
+
+
+@app.post("/api/emergency")
+def emergency():
+    """"Alert emergency services" on the hub screen. The hub has no phone line: this records the
+    request and pushes it to the household's phones (cloud), and the screen tells people to call."""
+    d = request.get_json(force=True, silent=True) or {}
+    emit_event("emergency", room=d.get("room"), by=d.get("by", "hub screen"),
+               contact=SETTINGS.get("alerts", {}).get("emergency_contact") or None)
+    return jsonify(ok=True, contact=SETTINGS.get("alerts", {}).get("emergency_contact") or None)
 
 
 @app.post("/api/system/restart")

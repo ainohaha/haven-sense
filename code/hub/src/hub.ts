@@ -46,6 +46,14 @@ export type HubRoom = {
   privacy: boolean // the room's camera is in privacy mode
   cameraDevice: string | null // gas node id of the room's camera
   cameraNote: string | null // why there is no live picture (cloud: only at home)
+  icon: string // room icon name (registry.ROOM_ICONS)
+  code: string | null // Canary code, e.g. "KB-01"
+  lastSeen: number | null // newest report from any of the room's devices (unix s)
+  alertSince: number | null // start of the current Elevated / Danger stretch
+  hushAt: number | null
+  hushBy: string | null
+  confirmedBy: string | null // what made it GET OUT: a metric key, or "co_exposure"
+  coExposure: number // 1.0 = sustained-CO GET OUT
 }
 
 // Hub-side BOS on a gas node's camera
@@ -98,7 +106,7 @@ export type HubLink = {
   hubSilentS: number | null // cloud: seconds since the hub's last report when that's too long
   cloudError: string | null
   home: string | null
-  overall: { level: Safety; label: string; headline: string } | null
+  overall: Overall | null
   rooms: HubRoom[]
   devices: HubDevice[]
   events: HubEvent[]
@@ -126,8 +134,9 @@ const LEVELS = ['clear', 'fair', 'attention', 'danger']
 const pretty = (s: string) => s.replace(/'/g, '’')
 
 type RawMetric = { key: string; label: string; sub: string; unit: string; value: number | null; level: string; status_text: string; fill: number }
-type RawRoom = { id: string; name: string; level: string; label: string; fill: number; worst_metric: string | null; stream_url: string | null; plume?: boolean; camera?: (CameraInfo & { device?: string }) | null; metrics: RawMetric[]; hush_s?: number; privacy?: boolean }
-type RawState = { overall: { level: Safety; label: string; headline: string }; rooms: RawRoom[] }
+type RawRoom = { id: string; name: string; level: string; label: string; fill: number; worst_metric: string | null; stream_url: string | null; plume?: boolean; camera?: (CameraInfo & { device?: string }) | null; metrics: RawMetric[]; hush_s?: number; privacy?: boolean; icon?: string; code?: string | null; last_seen?: number | null; alert_since?: number | null; hush_at?: number | null; hush_by?: string | null; confirmed_by?: string | null; co_exposure?: number }
+export type Overall = { level: Safety; label: string; headline: string; total_birds?: number; active_birds?: number; quiet_s?: number }
+type RawState = { overall: Overall; rooms: RawRoom[] }
 type RawDevice = { room: string; kind: string; ip: string | null; stream: string | null; streaming: number | null; local_level: number | null; sensor_ok?: boolean; mode?: string; camera?: CameraInfo | null; metrics: Record<string, number | string | null>; age_s: number }
 
 const STALE_S = 15 // same as the hub
@@ -177,6 +186,14 @@ function toRoom(r: RawRoom, devices: HubDevice[]): HubRoom {
     hushS: r.hush_s ?? 0,
     privacy: !!(r.privacy ?? r.camera?.privacy),
     cameraDevice: r.camera?.device ?? null,
+    icon: r.icon ?? 'home',
+    code: r.code ?? null,
+    lastSeen: r.last_seen ?? null,
+    alertSince: r.alert_since ?? null,
+    hushAt: r.hush_at ?? null,
+    hushBy: r.hush_by ?? null,
+    confirmedBy: r.confirmed_by ?? null,
+    coExposure: r.co_exposure ?? 0,
   }
 }
 
