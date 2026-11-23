@@ -173,6 +173,10 @@ function Keys({ ref, empty, onType, onBack, onDone }: {
   const lastShift = useRef(0)
   const repeat = useRef<number | undefined>(undefined)
   useEffect(() => () => window.clearTimeout(repeat.current), [])
+  // sentence case: a capital after the field is cleared
+  useEffect(() => {
+    if (empty) setShift((s) => (s === 'lock' ? s : 'once'))
+  }, [empty])
 
   const press = (fn: () => void) => (e: React.PointerEvent) => {
     e.preventDefault()
