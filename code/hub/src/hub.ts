@@ -142,13 +142,13 @@ type RawDevice = { room: string; kind: string; ip: string | null; stream: string
 const STALE_S = 15 // same as the hub
 
 function toCard(c: (typeof CARDS)[number], m: RawMetric | undefined): Metric {
-  if (!m) return { ...c, value: null, display: '—', level: 'unknown', status: 'No sensor', fill: 0 }
+  if (!m) return { ...c, value: null, display: 'n/a', level: 'unknown', status: 'No sensor', fill: 0 }
   const known = LEVELS.includes(m.level)
   const value = known ? m.value : null
   return {
     ...c,
     value,
-    display: value == null ? '—' : value.toFixed(c.decimals),
+    display: value == null ? 'n/a' : value.toFixed(c.decimals),
     level: known ? (m.level as Level) : 'unknown',
     status: m.status_text,
     fill: known ? Math.max(4, Math.min(100, m.fill * 100)) : 0,

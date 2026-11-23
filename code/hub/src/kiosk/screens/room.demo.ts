@@ -27,7 +27,7 @@ export function demoRoom(room: HubRoom | undefined): HubRoom | undefined {
   if (!room || !FORCE_OFFLINE) return room
   return {
     ...room, level: 'unknown', label: 'Offline', temp: null, humidity: null, lastSeen: today(14, 14),
-    metrics: room.metrics.map((m) => ({ ...m, value: null, display: '—', level: 'unknown', status: 'Offline' })),
+    metrics: room.metrics.map((m) => ({ ...m, value: null, display: 'n/a', level: 'unknown', status: 'Offline' })),
   }
 }
 

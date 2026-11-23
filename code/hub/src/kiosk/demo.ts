@@ -17,7 +17,7 @@ const CLEAN: V = { ch4_ratio: 0.98, co: 0, co2: 618, voc: 20, nox: 2, pm25: 6 }
 function metric(key: string, v: number | undefined, level: Level): Metric {
   const c = CARDS.find((x) => x.key === key)!
   return {
-    ...c, value: v ?? null, display: v == null ? '—' : v.toFixed(c.decimals), level,
+    ...c, value: v ?? null, display: v == null ? 'n/a' : v.toFixed(c.decimals), level,
     status: level === 'attention' ? 'Elevated' : level === 'danger' ? 'Danger' : level === 'unknown' ? 'Offline' : level === 'fair' ? 'Fair' : 'Clear', fill: 10,
   }
 }
