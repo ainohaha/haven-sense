@@ -175,10 +175,10 @@ export function Toggle({ on, onChange, label }: { on: boolean; onChange: (v: boo
       aria-checked={on}
       aria-label={label}
       onClick={() => onChange(!on)}
-      className={`relative h-[24px] w-[42px] shrink-0 rounded-full transition-colors ${on ? 'bg-ink' : 'bg-[#e4e4de]'}`}
+      className={`relative h-[28px] w-[46px] shrink-0 rounded-full transition-colors ${on ? 'bg-ink' : 'bg-[#e4e4de]'}`}
     >
       <span
-        className={`absolute top-[3px] size-[18px] rounded-full bg-white shadow-[0_1px_3px_#26302a33] transition-[left] ${on ? 'left-[21px]' : 'left-[3px]'}`}
+        className={`absolute top-[3px] size-[22px] rounded-full bg-white shadow-[0_1px_3px_#26302a33] transition-[left] ${on ? 'left-[21px]' : 'left-[3px]'}`}
       />
     </button>
   )
