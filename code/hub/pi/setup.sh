@@ -95,6 +95,15 @@ if [ -n "$UPLINK_SSID" ]; then
 fi
 mkdir -p ~/.haven && chmod 700 ~/.haven
 
+# The hub screen sets the backlight (Settings > Display > Brightness) and can restart the Pi
+# (Settings > About > Restart hub)
+echo 'SUBSYSTEM=="backlight", ACTION=="add", RUN+="/bin/chmod 0666 /sys/class/backlight/%k/brightness"' |
+  sudo tee /etc/udev/rules.d/99-haven-backlight.rules >/dev/null
+sudo chmod 0666 /sys/class/backlight/*/brightness 2>/dev/null || true
+echo "$USER ALL=(root) NOPASSWD: /sbin/reboot" > /tmp/haven-reboot
+sudo visudo -cf /tmp/haven-reboot >/dev/null && sudo install -m 440 /tmp/haven-reboot /etc/sudoers.d/haven-reboot
+rm -f /tmp/haven-reboot
+
 echo
 echo "Done. Hotspot \"$SSID\" (password $PASS) is up; the hub runs at http://10.42.0.1:5000"
 echo "Logs: journalctl -u haven-hub -f      Reboot to start the kiosk."
