@@ -19,7 +19,7 @@
 //
 // Data flow
 //   Every 2 s the node POSTs readings to the hub. The hub replies with
-//   {"alarm": 0|1|2, "hush_s": N} for this room (0 clear, 1 attention, 2 danger;
+//   {"alarm": 0|1|2, "hush_s": N, "vol": 0-100, "quiet": bool} for this room (0 clear, 1 attention, 2 danger;
 //   hush_s > 0 = someone dismissed the alarm: stay quiet that long, LED still on).
 //   Danger needs both a plume on camera and CO or CH4 at attention or worse; either
 //   alone is attention. Exception: sustained CO (exposure score, see CO_DOSE_*) is
@@ -80,7 +80,7 @@ const uint32_t SENSOR_WARMUP_MS = 5UL * 60UL * 1000UL;  // DFRobot: CO needs >5 
                                                        // CH4 preheat not verified: confirm on the wiki.
 
 // Local fallback thresholds. Keep these in sync with METRICS in haven_hub.py.
-const float CO_ATTENTION_PPM  = 30.0f;
+const float CO_ATTENTION_PPM  = 35.0f;   // design scale: Elevated from 35 ppm
 const float CO_DANGER_PPM     = 70.0f;
 const float CH4_ATTENTION_RATIO = 1.5f;   // placeholder: calibrate from your bench test
 const float CH4_DANGER_RATIO    = 2.0f;   // placeholder: calibrate from your bench test
@@ -121,6 +121,10 @@ const int   CHUNK_MS    = 50;
 //   GET OUT:   a loud canary song on repeat until the danger clears or someone hushes it.
 const float ATTENTION_VOLUME = 0.5f;  // 0..1 of full scale
 const float GETOUT_VOLUME    = 1.0f;  // full scale; lower it if the XIAO browns out (resets) when it plays
+// The hub's Settings > Alerts volume scales the Attention song and test chirps. GET OUT always
+// plays at GETOUT_VOLUME: a danger alarm must not be turned down from a settings screen.
+volatile float hubVolume = 0.8f;
+const char* FW_VERSION = "2.5.0";
 // ----------------------------------------------------
 
 DFRobot_GAS_I2C gas(&Wire, 0x74);
@@ -269,7 +273,7 @@ void alarmTask(void*) {
     int lvl = currentLevel();
     if (lvl != lastLevel) {
       if (lvl == 2) player.play(CANARY_GETOUT, CANARY_GETOUT_LEN, true, GETOUT_VOLUME);
-      else if (lvl == 1 && lastLevel < 1) player.play(CANARY_ATTENTION, CANARY_ATTENTION_LEN, false, ATTENTION_VOLUME);
+      else if (lvl == 1 && lastLevel < 1) player.play(CANARY_ATTENTION, CANARY_ATTENTION_LEN, false, ATTENTION_VOLUME * hubVolume);
       else if (lvl < lastLevel) player.stop();       // calmer now: stop the louder song
       lastLevel = lvl;
     }
@@ -277,7 +281,7 @@ void alarmTask(void*) {
     if (req >= 0) {
       songRequest = -1;
       if (req == 2) player.play(CANARY_GETOUT, CANARY_GETOUT_LEN, false, GETOUT_VOLUME);
-      else player.play(CANARY_ATTENTION, CANARY_ATTENTION_LEN, false, ATTENTION_VOLUME);
+      else player.play(CANARY_ATTENTION, CANARY_ATTENTION_LEN, false, ATTENTION_VOLUME * hubVolume);
     }
     bool mute = hushed(lvl) && req < 0;
     // Fallback: green blinks off for 100 ms every 2 s, so you can see the node is on its own
@@ -638,12 +642,12 @@ void postToHub() {
   char stream[48];
   if (cameraOk) snprintf(stream, sizeof stream, "\"http://%s:81/stream\"", ip.c_str());
   else snprintf(stream, sizeof stream, "null");
-  char body[700];
+  char body[760];
   snprintf(body, sizeof body,
-           "{\"device\":\"%s\",\"room\":\"%s\",\"kind\":\"gas\",\"ip\":\"%s\","
+           "{\"device\":\"%s\",\"room\":\"%s\",\"kind\":\"gas\",\"ip\":\"%s\",\"rssi\":%d,\"fw\":\"%s\","
            "\"stream\":%s,\"streaming\":%d,\"local_level\":%d,\"mode\":\"%s\",\"bos_usable\":%d,"
            "\"metrics\":{\"co\":%s,\"ch4_mv\":%s,\"ch4_ratio\":%s}}",
-           DEVICE_ID, ROOM_ID, ip.c_str(), stream, streamClients,
+           DEVICE_ID, ROOM_ID, ip.c_str(), (int)WiFi.RSSI(), FW_VERSION, stream, streamClients,
            localLevel(), localMode ? "fallback" : "hub", usableCount,
            sCo, sMv, sRatio);
   Serial.println(body);
@@ -679,6 +683,12 @@ void postToHub() {
       } else {
         hushUntil = 0;                    // hub cancelled or the hush ran out
       }
+    }
+    int v = resp.indexOf("\"vol\"");
+    if (v >= 0) {
+      int colon = resp.indexOf(':', v);
+      long pct = colon >= 0 ? resp.substring(colon + 1).toInt() : 80;
+      hubVolume = constrain(pct, 10, 100) / 100.0f;   // never fully silent
     }
   }
   hubPostResult(code);
