@@ -37,6 +37,8 @@ import logging
 import math
 import os
 import queue
+import re
+import secrets
 import subprocess
 import threading
 import time
@@ -639,6 +641,20 @@ def ingest():
 
 
 ALERT_SINCE = {}       # room -> when its current Elevated / Danger stretch began
+LAST_WORST = {}        # room -> metric behind its last Elevated / Fair / Danger level (for "back to normal")
+
+
+def worst_reading(rs):
+    """(metric key, value) behind a room's level: the camera plume names the sensor that confirmed it."""
+    key = rs.get("worst_metric")
+    if key == "plume":
+        key = rs.get("confirmed_by") or "plume"
+    if key == "co_exposure":
+        key = "co"
+    if key is None:
+        key = LAST_WORST.get(rs["id"])
+    m = next((m for m in rs.get("metrics", []) if m.get("key") == key), None)
+    return key, (m or {}).get("value")
 
 
 def track_room(rs):
@@ -654,8 +670,12 @@ def track_room(rs):
     if prev is None or prev == cur:
         return
     if prev[0] != cur[0]:
+        metric, value = worst_reading(rs)
+        if rs.get("worst_metric"):
+            LAST_WORST[rs["id"]] = metric
         emit_event("level", room=rs["id"], room_name=rs["name"], level=rs["level"], previous=prev[0],
-                   alarm=rs["alarm"], worst=rs.get("worst_metric"), confirmed_by=rs.get("confirmed_by"))
+                   alarm=rs["alarm"], worst=rs.get("worst_metric"), confirmed_by=rs.get("confirmed_by"),
+                   metric=metric, value=value)
     if prev[1] != cur[1]:
         emit_event("plume" if cur[1] else "plume_clear", room=rs["id"], room_name=rs["name"])
 
@@ -920,6 +940,35 @@ def history_api():
     m = METRICS[metric]
     return jsonify(room=room, metric=metric, since=since, until=until, unit=m["unit"],
                    thresholds={"fair": m["fair"], "elevated": m["attention"], "danger": m["danger"]}, **out)
+
+
+EXPORTS = {}           # token -> (expires, filename, bytes): files a phone can fetch by QR code
+EXPORT_TTL_S = 900
+
+
+@app.post("/api/exports")
+def export_create():
+    """Keep a file made on the hub screen (the History CSV) for 15 minutes, so a phone on the same
+    Wi-Fi can download it from the QR code. Body: the file; ?name=haven-history.csv"""
+    body = request.get_data(cache=False)
+    if not body or len(body) > 5_000_000:
+        return jsonify(error="send the file as the request body (5 MB max)"), 400
+    now = time.time()
+    for t in [t for t, e in EXPORTS.items() if e[0] < now]:
+        EXPORTS.pop(t, None)
+    name = re.sub(r"[^A-Za-z0-9._-]", "", request.args.get("name", "")) or "haven-history.csv"
+    token = secrets.token_urlsafe(12)
+    EXPORTS[token] = (now + EXPORT_TTL_S, name, body)
+    return jsonify(url=f"/api/exports/{token}/{name}", expires=now + EXPORT_TTL_S)
+
+
+@app.get("/api/exports/<token>/<name>")
+def export_get(token, name):
+    e = EXPORTS.get(token)
+    if not e or e[0] < time.time():
+        return Response("This link has expired. Make a new QR code on the hub.", 404, mimetype="text/plain")
+    return Response(e[2], mimetype="text/csv",
+                    headers={"Content-Disposition": f'attachment; filename="{e[1]}"', "Cache-Control": "no-store"})
 
 
 @app.get("/api/events")
