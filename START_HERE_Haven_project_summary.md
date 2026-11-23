@@ -183,6 +183,17 @@ Nothing from 2026-11-16 is on the hardware yet.
 3. **Record real clips** and tune: lighter, aerosol, a person walking, a hand wave without gas, a still scene for 60 s, and lights switching. Use `/api/record`, then `bos_replay.py`. The methane column in each clip's `meta.jsonl` shows whether the SEN0565 reacts to butane. GET OUT for a lighter needs that.
 4. **Cloud: one script.** Double-click `code/cloud/setup_cloud.command`. It creates the Supabase project on your account and does everything else it can. It then lists what is left for you: putting the phone app online, setting the Site URL, and the USB Wi-Fi adapter. The cloud parts were tested against a mock Supabase, a local Postgres and stand-in CLI responses, not a live project.
 
+## 4c. New hub screens (2026-11-23)
+
+The touchscreen now runs the "Haven Hub - Screens" Figma design (1024 x 600): Home, full-screen alerts, night mode, screensaver, Room, Sensor charts, History, Birds (add, self-test, calibrate, on-screen keyboard) and Settings. The old dashboard is now only the phone app (cloud build).
+
+- The hub keeps its own history (`~/.haven/history.sqlite`, 30 days), so charts and History work without internet.
+- Alerts take over the screen in Danger. Tapping the dial asks to confirm, then shows Home with the live reading; the alarm keeps sounding. There is no hush button on the hub screen (the phone app still has it).
+- `?demo=<state>` in the address shows the design's example data (see `code/hub/src/kiosk/demo.ts`).
+- Thresholds follow the design's scale: CO Elevated 35 ppm (was 30), so re-flash the gas node.
+
+To put it on the Pi: run `code/mac/sync_dashboard.command`, then `Update Haven Pi.command`. The updater now also copies `registry.py` and `store.py`, and asks for the Pi password once to let the hub set the screen brightness and restart the Pi.
+
 ## 5. History (short)
 
 - **2026-11-02/03:** first node firmware (camera BOS plume alert, LEDs, speaker chirp) and the first Pi hub.
