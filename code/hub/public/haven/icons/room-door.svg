@@ -1,0 +1,11 @@
+<svg width="24" height="24" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+<g id="Icons">
+<g id="Icon/room-hallway">
+<path id="Vector" d="M13 4H16C16.5304 4 17.0391 4.21071 17.4142 4.58579C17.7893 4.96086 18 5.46957 18 6V20" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" stroke="#26302A"/>
+<path id="Vector_2" d="M2 20H5" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" stroke="#26302A"/>
+<path id="Vector_3" d="M13 20H22" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" stroke="#26302A"/>
+<path id="Vector_4" d="M10 12V12.01" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" stroke="#26302A"/>
+<path id="Vector_5" d="M13.0001 4.55999V20.72C12.9995 20.7991 12.9802 20.8769 12.9437 20.947C12.9072 21.0172 12.8546 21.0777 12.7901 21.1236C12.7257 21.1694 12.6513 21.1994 12.5731 21.2109C12.4949 21.2225 12.415 21.2153 12.3401 21.19L6.3601 19.07C6.22234 18.9591 6.11645 18.8137 6.0532 18.6486C5.98996 18.4835 5.97164 18.3045 6.0001 18.13V5.46999C6.00092 5.26327 6.06579 5.06189 6.18577 4.89355C6.30576 4.72522 6.47496 4.5982 6.6701 4.52999L12.3401 2.58999C12.415 2.56468 12.4949 2.5575 12.5731 2.56905C12.6513 2.58059 12.7257 2.61053 12.7901 2.65641C12.8546 2.70228 12.9072 2.76278 12.9437 2.83294C12.9802 2.90309 12.9995 2.98091 13.0001 3.05999V4.55999Z" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" stroke="#26302A"/>
+</g>
+</g>
+</svg>

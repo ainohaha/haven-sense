@@ -1,0 +1,10 @@
+<svg width="24" height="24" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+<g id="Icons">
+<g id="Icon/room-garage">
+<path id="Vector" d="M19 17H21C21.6 17 22 16.6 22 16V13C22 12.1 21.3 11.3 20.5 11.1L18 10L15.3 6.4C15.0771 6.2234 14.8191 6.09637 14.5432 6.0274C14.2673 5.95842 13.9798 5.94908 13.7 6H7.30001C6.98083 6.01136 6.66902 6.099 6.39065 6.25558C6.11229 6.41216 5.87547 6.63313 5.70001 6.9L3.00001 11L2.50001 11.3C2.31776 11.4601 2.17706 11.662 2.08997 11.8884C2.00289 12.1149 1.97202 12.359 2.00001 12.6V16C2.00001 16.6 2.40001 17 3.00001 17H5.00001" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" stroke="#26302A"/>
+<path id="Vector_2" d="M9 17C9 18.1046 8.10457 19 7 19C5.89543 19 5 18.1046 5 17C5 15.8954 5.89543 15 7 15C8.10457 15 9 15.8954 9 17Z" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" stroke="#26302A"/>
+<path id="Vector_3" d="M19 17C19 18.1046 18.1046 19 17 19C15.8954 19 15 18.1046 15 17C15 15.8954 15.8954 15 17 15C18.1046 15 19 15.8954 19 17Z" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" stroke="#26302A"/>
+<path id="Vector_4" d="M9 17H15" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" stroke="#26302A"/>
+</g>
+</g>
+</svg>

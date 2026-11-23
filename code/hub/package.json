@@ -12,7 +12,8 @@
   "dependencies": {
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
-    "@supabase/supabase-js": "^2.45.4"
+    "@supabase/supabase-js": "^2.45.4",
+    "qrcode-generator": "1.4.4"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

@@ -172,10 +172,10 @@ void loop() {
 
   char body[600];
   snprintf(body, sizeof body,
-           "{\"device\":\"%s\",\"room\":\"%s\",\"kind\":\"aqi\",\"ip\":\"%s\",\"sensor_ok\":%s,"
+           "{\"device\":\"%s\",\"room\":\"%s\",\"kind\":\"aqi\",\"ip\":\"%s\",\"rssi\":%d,\"fw\":\"2.5.0\",\"sensor_ok\":%s,"
            "\"metrics\":{\"pm1\":%s,\"pm25\":%s,\"pm4\":%s,\"pm10\":%s,\"rh\":%s,\"temp\":%s,"
            "\"voc\":%s,\"nox\":%s,\"co2\":%s}}",
-           DEVICE_ID, ROOM_ID, WiFi.localIP().toString().c_str(), ok ? "true" : "false",
+           DEVICE_ID, ROOM_ID, WiFi.localIP().toString().c_str(), (int)WiFi.RSSI(), ok ? "true" : "false",
            sPm1, sPm25, sPm4, sPm10, sRh, sT, sVoc, sNox, sCo2);
 
   Serial.println(body);

@@ -61,6 +61,10 @@ export function alertFor(ev: HavenEvent): Alert | null {
     return { title: `${room}: alarm hushed`, body: `Quiet for ${mins} min (by ${ev.data.by ?? "someone"}). It sounds again if it gets worse.`,
       tag: `${tag}-hush`, urgent: false };
   }
+  if (ev.kind === "emergency") {
+    return { title: `Emergency: help asked for at home`, body: `Someone pressed "Alert emergency services" on the hub${ev.room_id ? ` (${room})` : ""}. Call 911 if no one has yet.`,
+      tag: `${tag}-emergency`, urgent: true };
+  }
   return null;
 }
 
