@@ -194,6 +194,15 @@ The touchscreen now runs the "Haven Hub - Screens" Figma design (1024 x 600): Ho
 
 To put it on the Pi: run `code/mac/sync_dashboard.command`, then `Update Haven Pi.command`. The updater now also copies `registry.py` and `store.py`, and asks for the Pi password once to let the hub set the screen brightness and restart the Pi.
 
+## 4d. New phone app (2026-11-24)
+
+The phone app now follows the Figma "Mobile - iPhone 16" page: Home (clear, attention, danger), Room, Sensor chart and full-screen chart, Find the leak, Get help, Help on the way, History, Birds, Bird and a Settings tab.
+
+- Cloud build (Supabase): sign in, live data from anywhere. At home, `http://10.42.0.1:5000/?phone` opens the same app straight from the hub, with no sign-in and with the camera picture.
+- Calls are real `tel:` links. 911 is always there; gas, electric, emergency contact, technician and the home address are entered once in Settings and stay on that phone.
+- Before using it with the cloud: re-run `code/cloud/schema.sql` (the end of the file adds the chart function and the new phone commands; safe to run again) and redeploy the `notify` function.
+- Not possible with the current hardware or data: battery and nest (birds are mains powered), responder arrival times, streaming readings to responders.
+
 ## 5. History (short)
 
 - **2026-11-02/03:** first node firmware (camera BOS plume alert, LEDs, speaker chirp) and the first Pi hub.
