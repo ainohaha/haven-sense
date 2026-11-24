@@ -24,6 +24,20 @@ type HavenEvent = {
 };
 type Alert = { title: string; body: string; tag: string; urgent: boolean };
 
+const NAME: Record<string, string> = {
+  co: "Carbon monoxide", ch4_ratio: "Methane", co2: "Stuffiness", voc: "Chemical fumes",
+  nox: "Combustion fumes", pm25: "Fine particles", co_exposure: "Carbon monoxide",
+};
+
+// "2.4× baseline" / "120 ppm" from the level event's reading (metric, value)
+function reading(metric: unknown, value: unknown): string | null {
+  if (typeof value !== "number") return null;
+  if (metric === "ch4_ratio") return `${value.toFixed(1)}× baseline`;
+  if (metric === "co" || metric === "co2") return `${Math.round(value)} ppm`;
+  if (metric === "pm25") return `${value.toFixed(0)} µg/m³`;
+  return null;
+}
+
 const WHAT: Record<string, string> = {
   co: "carbon monoxide", ch4_ratio: "natural gas", co2: "CO2", voc: "chemical fumes",
   nox: "combustion fumes", pm25: "fine particles", plume: "gas seen on the camera",
@@ -36,10 +50,15 @@ export function alertFor(ev: HavenEvent): Alert | null {
   if (ev.kind === "level") {
     const level = String(ev.data.level), prev = String(ev.data.previous);
     if (level === "danger") {
-      const why = ev.data.confirmed_by === "co_exposure"
-        ? "Carbon monoxide has stayed high"
-        : "Gas seen on the camera and confirmed by the sensors";
-      return { title: `GET OUT: ${room}`, body: `${why}. Leave now and call for help from outside.`, tag, urgent: true };
+      // Lock screen design: "Methane: Danger in Kid's bedroom" / "2.4× baseline and rising. Leave the house now. ..."
+      const metric = ev.data.metric ?? (ev.data.confirmed_by === "co_exposure" ? "co" : ev.data.confirmed_by);
+      const name = NAME[String(metric)] ?? "Gas";
+      const r = reading(metric, ev.data.value);
+      const co = metric === "co" || metric === "co_exposure";
+      const lead = ev.data.confirmed_by === "co_exposure" ? `Carbon monoxide has stayed high${r ? ` (${r})` : ""}. `
+        : r ? `${r} and rising. ` : co ? "Carbon monoxide is high. " : "Gas seen on the camera and confirmed by the sensors. ";
+      const act = co ? "Get everyone outside to fresh air now." : "Leave the house now.";
+      return { title: `${name}: Danger in ${room}`, body: `${lead}${act} Tap to find the leak or get help.`, tag, urgent: true };
     }
     if (level === "attention") {
       const what = WHAT[String(ev.data.worst)] ?? "air quality";
@@ -62,7 +81,7 @@ export function alertFor(ev: HavenEvent): Alert | null {
       tag: `${tag}-hush`, urgent: false };
   }
   if (ev.kind === "emergency") {
-    return { title: `Emergency: help asked for at home`, body: `Someone pressed "Alert emergency services" on the hub${ev.room_id ? ` (${room})` : ""}. Call 911 if no one has yet.`,
+    return { title: `Emergency: help asked for at home`, body: `Someone asked for emergency help ${ev.data.by === "phone" ? "in the Haven app" : "on the hub"}${ev.room_id ? ` (${room})` : ""}. Call 911 if no one has yet.`,
       tag: `${tag}-emergency`, urgent: true };
   }
   return null;

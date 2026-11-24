@@ -136,7 +136,7 @@ What sends an alert:
 
 | Event | Alert |
 |---|---|
-| A room reaches GET OUT | "GET OUT: Kitchen", urgent |
+| A room reaches GET OUT | "Methane: Danger in Kitchen" (the sensor and its reading), urgent |
 | A room reaches Attention | "Attention: Kitchen", with what is rising or "possible gas seen" |
 | A room goes back to clear after an alert | "All clear: Kitchen" |
 | A room goes offline while alerting | "Haven lost contact with Kitchen", urgent |
