@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { CLOUD, sendLoginLink, useSession } from '../cloud'
+import { CLOUD, installAppLinks, sendLoginLink, useSession } from '../cloud'
 import { useHubConnection } from '../hub'
 import { DEMO_METRIC, DEMO_ROOM, DEMO_SCREEN, PHONE_DEMO, phoneDemoLink } from './demo'
 import { tabOf, type PhoneProps, type PhoneRoute } from './routes'
@@ -62,6 +62,10 @@ function Main() {
   const link = useMemo(() => (PHONE_DEMO ? phoneDemoLink(PHONE_DEMO) : live), [live])
   const [stack, setStack] = useState<PhoneRoute[]>(() => [initialRoute()])
   const route = stack[stack.length - 1]
+
+  useEffect(() => {
+    if (!PHONE_DEMO) installAppLinks()
+  }, [])
 
   const go = useCallback((r: PhoneRoute) => {
     setStack((s) => (r.name === 'home' ? [r] : [...s, r]))

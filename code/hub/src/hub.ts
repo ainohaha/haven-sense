@@ -83,6 +83,8 @@ export type HubDevice = {
   mode: string | null // gas node: "hub" or "fallback" (detecting plumes itself)
   camera: CameraInfo | null
   metrics: Record<string, number | string | null>
+  rssi: number | null // Wi-Fi signal (dBm) the device reports
+  fw: string | null // firmware version
 }
 
 // Recorded by this screen (the hub keeps no history): a room reaching Attention or Danger
@@ -137,7 +139,7 @@ type RawMetric = { key: string; label: string; sub: string; unit: string; value:
 type RawRoom = { id: string; name: string; level: string; label: string; fill: number; worst_metric: string | null; stream_url: string | null; plume?: boolean; camera?: (CameraInfo & { device?: string }) | null; metrics: RawMetric[]; hush_s?: number; privacy?: boolean; icon?: string; code?: string | null; last_seen?: number | null; alert_since?: number | null; hush_at?: number | null; hush_by?: string | null; confirmed_by?: string | null; co_exposure?: number }
 export type Overall = { level: Safety; label: string; headline: string; total_birds?: number; active_birds?: number; quiet_s?: number }
 type RawState = { overall: Overall; rooms: RawRoom[] }
-type RawDevice = { room: string; kind: string; ip: string | null; stream: string | null; streaming: number | null; local_level: number | null; sensor_ok?: boolean; mode?: string; camera?: CameraInfo | null; metrics: Record<string, number | string | null>; age_s: number }
+type RawDevice = { room: string; kind: string; ip: string | null; stream: string | null; streaming: number | null; local_level: number | null; sensor_ok?: boolean; mode?: string; camera?: CameraInfo | null; metrics: Record<string, number | string | null>; age_s: number; rssi?: number | null; fw?: string | null }
 
 const STALE_S = 15 // same as the hub
 
@@ -161,6 +163,7 @@ function toDevice(id: string, d: RawDevice, extraAge = 0): HubDevice {
     id, kind: d.kind, room: d.room, ip: d.ip, online: age < STALE_S, age,
     localLevel: d.local_level, sensorOk: d.sensor_ok ?? null, streamUrl: d.stream,
     streaming: d.streaming ?? 0, mode: d.mode ?? null, camera: d.camera ?? null, metrics: d.metrics ?? {},
+    rssi: d.rssi ?? null, fw: d.fw ?? null,
   }
 }
 

@@ -214,7 +214,7 @@ export function BackLink({ label, onClick }: { label: string; onClick: () => voi
 }
 
 export function PageTitle({ children, className = '' }: { children: ReactNode; className?: string }) {
-  return <h1 className={`font-title text-[24px] leading-[28px] font-medium tracking-[0.24px] text-heading ${className}`}>{children}</h1>
+  return <h1 className={`font-title text-[24px] leading-[28px] font-bold tracking-[0.24px] text-heading ${className}`}>{children}</h1>
 }
 
 export function Caption({ children, className = '' }: { children: ReactNode; className?: string }) {
