@@ -14,16 +14,17 @@ function yesterdayAt(h: number, m: number) {
   return d.getTime() / 1000
 }
 
-const bird = (room: string, name: string, icon: string, code: string, rssi: number): PhoneBird => ({
+const bird = (room: string, name: string, icon: string, code: string, rssi: number, pct: number, onNest = true): PhoneBird => ({
   room, name, icon, code, online: true, rssi, bars: rssi > -60 ? 4 : rssi > -67 ? 3 : rssi > -75 ? 2 : 1,
   lastSeen: Date.now() / 1000, lastSelftest: yesterdayAt(10, 0), selftest: { passed: 6, total: 6 },
+  power: { pct, onNest, charging: onNest },
 })
 
 export const DEMO_BIRDS: PhoneBird[] = [
-  bird('main_bedroom', 'Main bedroom', 'bed', 'MB-01', -52),
-  bird('kids_bedroom', 'Kid’s bedroom', 'bear', 'KB-01', -48),
-  bird('kitchen', 'Kitchen', 'kitchen', 'KT-01', -55),
-  bird('utility_room', 'Utility room', 'utility', 'UT-01', -78),
+  bird('main_bedroom', 'Main bedroom', 'bed', 'MB-01', -52, 96),
+  bird('kids_bedroom', 'Kid’s bedroom', 'bear', 'KB-01', -48, 82, false),
+  bird('kitchen', 'Kitchen', 'kitchen', 'KT-01', -55, 92),
+  bird('utility_room', 'Utility room', 'utility', 'UT-01', -78, 64),
 ]
 
 export const DEMO_WIFI = 'Home-5G'

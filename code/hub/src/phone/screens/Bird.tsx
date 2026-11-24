@@ -36,7 +36,7 @@ export function Bird({ link, back, demo, route }: PhoneProps & { route: Extract<
     )
 
   const b = { ...found, name: demoName ?? found.name, lastSelftest: demoTest ?? found.lastSelftest }
-  const status = !b.online ? 'Offline' : b.bars == null ? 'Online' : `Online · ${signalWord(b.bars).toLowerCase()} signal`
+  const status = !b.online ? 'Offline' : !b.power.onNest ? 'Off nest · with you' : b.bars != null && b.bars <= 1 ? 'On nest · weak signal' : `On nest${b.power.charging ? ' · charging' : ''}`
   const signal = !b.online
     ? b.lastSeen ? `No signal · last heard ${relDayTime(b.lastSeen)}` : 'No signal'
     : b.rssi != null && b.bars != null ? `${signalWord(b.bars)} · ${dbm(b.rssi)}` : 'Connected'
@@ -81,7 +81,7 @@ export function Bird({ link, back, demo, route }: PhoneProps & { route: Extract<
         </div>
       </div>
       <div className="flex flex-col">
-        <Fact label="Power" value={b.online ? 'Plugged in' : 'Plugged in · not reporting'} />
+        <Fact label="Battery" value={`${b.power.pct}% · ${b.power.onNest ? (b.power.charging ? 'charging on nest' : 'on nest') : 'off nest'}`} />
         <Fact label="Signal" value={signal} />
         <Fact label="Last self-test" value={b.lastSelftest ? relDayTime(b.lastSelftest) : 'Run one to check the sensors'} muted={!b.lastSelftest} />
       </div>

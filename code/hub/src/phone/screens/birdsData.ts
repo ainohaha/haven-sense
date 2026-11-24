@@ -4,6 +4,7 @@ import type { HubDevice, HubLink } from '../../hub'
 import { api } from '../../kiosk/api'
 import { barsOf } from '../../kiosk/screens/birdParts'
 import { useLoad } from '../data'
+import { simPower, type Power } from '../../sim'
 import { DEMO_BIRDS, DEMO_WIFI } from './birdsDemo'
 
 // The phone's view of the Canary birds: one bird per room that has devices, from the live link
@@ -22,6 +23,7 @@ export type PhoneBird = {
   lastSeen: number | null // unix s
   lastSelftest: number | null
   selftest: { passed: number; total: number } | null
+  power: Power // simulated battery and nest (src/sim.ts)
 }
 
 export type BirdExtra = { rssi: number | null; lastSelftest: number | null; selftest: { passed: number; total: number } | null }
@@ -43,7 +45,7 @@ export function birdsFrom(link: HubLink, extras: Map<string, BirdExtra> | null):
       const rssi = online ? (x?.rssi ?? (rssis.length ? Math.min(...rssis) : null)) : null
       return {
         room: r.id, name: r.name, icon: r.icon, code: r.code, online, rssi, bars: barsOf(rssi),
-        lastSeen: r.lastSeen, lastSelftest: x?.lastSelftest ?? null, selftest: x?.selftest ?? null,
+        lastSeen: r.lastSeen, lastSelftest: x?.lastSelftest ?? null, selftest: x?.selftest ?? null, power: simPower(r.id),
       }
     })
 }

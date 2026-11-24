@@ -18,7 +18,7 @@ const STEP: Record<HelpStep['kind'], { color: string; title: (n: Names) => strin
   called_contact: { color: C.clear, title: (n) => `${n.contact || 'Emergency contact'} called`, detail: () => 'From this phone' },
   called_technician: { color: C.clear, title: () => 'Haven technician called', detail: () => 'From this phone' },
   hub_alerted: { color: C.fair, title: () => 'Household alerted', detail: () => 'Haven sent an alert to your other phones' },
-  shared: { color: C.fair, title: () => 'Live readings shared', detail: () => 'Sent in a message' },
+  shared: { color: C.fair, title: () => 'Live readings shared', detail: () => 'Responders see the readings and leak spot' },
 }
 type Names = { gas: string; electric: string; contact: string }
 
@@ -41,7 +41,7 @@ export function HelpOnWay({ link, go, demo, route }: PhoneProps & { route: Phone
   const last911 = [...help.steps].reverse().find((s) => s.kind === 'called_911')
   // the reading behind the alert (methane unless another sensor raised it)
   const key = r ? metricKey(r) : null
-  const reading = methane(r, key && r?.metrics.some((m) => m.key === key) ? key : 'ch4_ratio')
+  const reading = methane(r, key && r?.metrics.some((m) => m.key === key) ? key : 'ch4_lel')
   const names: Names = { gas: c.gasName, electric: c.electricName, contact: c.contactName }
   const rows: TimelineRow[] = demo
     ? DEMO_TIMELINE

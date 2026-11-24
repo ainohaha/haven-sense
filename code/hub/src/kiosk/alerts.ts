@@ -3,17 +3,17 @@ import type { HubRoom } from '../hub'
 
 // What the alert screens say for each gas, and the reading line ("120 ppm and rising").
 
-export type AlertGas = 'ch4_ratio' | 'co' | 'gas'
+export type AlertGas = 'ch4_lel' | 'co' | 'gas'
 
 export function alertGas(r: HubRoom): AlertGas {
   const k = r.worst === 'plume' ? r.confirmedBy : r.worst
   if (k === 'co' || k === 'co_exposure') return 'co'
-  if (k === 'ch4_ratio') return 'ch4_ratio'
+  if (k === 'ch4_lel') return 'ch4_lel'
   return 'gas'
 }
 
 export const GAS_TEXT: Record<AlertGas, { name: string; detected: string; normal: string; steps: string[]; silenced: string[]; after: (room: string) => string[] }> = {
-  ch4_ratio: {
+  ch4_lel: {
     name: 'Methane',
     detected: 'Methane detected',
     normal: 'Methane normal',
@@ -40,10 +40,10 @@ export const GAS_TEXT: Record<AlertGas, { name: string; detected: string; normal
 }
 
 export function metricValue(r: HubRoom, gas: AlertGas): { value: number | null; text: string } {
-  const key = gas === 'gas' ? r.metrics.find((m) => m.key === 'ch4_ratio')?.value != null ? 'ch4_ratio' : 'co' : gas
+  const key = gas === 'gas' ? r.metrics.find((m) => m.key === 'ch4_lel')?.value != null ? 'ch4_lel' : 'co' : gas
   const m = r.metrics.find((x) => x.key === key)
   if (!m || m.value == null) return { value: null, text: 'No reading' }
-  if (key === 'ch4_ratio') return { value: m.value, text: `${m.value.toFixed(1)}× baseline` }
+  if (key === 'ch4_lel') return { value: m.value, text: `${Math.round(m.value)}% LEL` }
   return { value: m.value, text: `${Math.round(m.value)} ppm` }
 }
 
@@ -53,7 +53,7 @@ export function cardReading(r: HubRoom): string | null {
   if (key === 'plume') return 'gas seen on camera'
   const m = r.metrics.find((x) => x.key === (key === 'co_exposure' ? 'co' : key))
   if (!m || m.value == null) return null
-  if (m.key === 'ch4_ratio') return `${m.value.toFixed(1)}× methane`
+  if (m.key === 'ch4_lel') return `${Math.round(m.value)}% LEL methane`
   const chem: Record<string, string> = { co: 'CO', co2: 'CO₂', voc: 'VOC', nox: 'NOₓ', pm25: 'PM2.5' }
   return `${m.display}${m.unit && m.unit !== '' ? ` ${m.unit}` : ''} ${chem[m.key] ?? ''}`.trim()
 }
@@ -70,7 +70,7 @@ export function useTrends() {
     hist.current.set(key, h)
     const first = h[0].v
     const d = v - first
-    const tol = Math.max(Math.abs(first) * 0.05, key.endsWith('ch4_ratio') ? 0.05 : 1)
+    const tol = Math.max(Math.abs(first) * 0.05, key.endsWith('ch4_lel') ? 0.05 : 1)
     return d > tol ? 'rising' : d < -tol ? 'falling' : 'steady'
   }
 }

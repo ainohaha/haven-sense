@@ -107,10 +107,30 @@ ALARM_FROM_LEVEL = {"clear": 0, "fair": 0, "attention": 1, "danger": 2}
 # Sources and status of each line are in the chat notes; PLACEHOLDER lines
 # are not from a standard and need your calibration or a cited source.
 # ---------------------------------------------------------------------------
+# The gas node reports methane as a ratio to the sensor's clean-air baseline (ch4_ratio). The
+# screens show % LEL, as the product will with a calibrated sensor. Until then this maps the ratio
+# onto % LEL through the points below (the alarm thresholds), linear in between and beyond.
+CH4_LEL_POINTS = [(1.0, 0.0), (1.2, 1.0), (1.5, 10.0), (2.0, 20.0), (3.0, 40.0)]
+
+
+def ch4_lel_from_ratio(ratio):
+    pts = CH4_LEL_POINTS
+    if ratio <= pts[0][0]:
+        return 0.0
+    for (r0, l0), (r1, l1) in zip(pts, pts[1:]):
+        if ratio <= r1:
+            return round(l0 + (ratio - r0) * (l1 - l0) / (r1 - r0), 1)
+    (r0, l0), (r1, l1) = pts[-2], pts[-1]
+    return round(min(100.0, l1 + (ratio - r1) * (l1 - l0) / (r1 - r0)), 1)
+
+
 METRICS = {
-    "ch4_ratio": dict(label="Natural gas", short="gas", sub="Methane, relative to clean-air baseline",
-                      unit="x baseline", fair=1.2, attention=1.5, danger=2.0,       # PLACEHOLDER
-                      scale=(1.0, 3.0), alarms=True),
+    # Methane in % of the lower explosive limit. ESTIMATED from the SEN0565's ratio to its clean-air
+    # baseline (see ch4_lel_from_ratio); the thresholds 1 / 10 / 20 % LEL sit exactly on the old
+    # ratio limits 1.2 / 1.5 / 2.0, so alarm behaviour is unchanged.
+    "ch4_lel": dict(label="Natural gas", short="gas", sub="Methane, % of the lower explosive limit",
+                    unit="% LEL", fair=1, attention=10, danger=20,
+                    scale=(0, 40), alarms=True),
     # The design system's one four-level scale (Clear / Fair / Elevated / Danger; "attention"
     # here = Elevated). Sources as listed there.
     "co": dict(label="Carbon monoxide", short="CO", sub="CO", unit="ppm",
@@ -140,7 +160,7 @@ PM_SMOOTHING = 0.2      # exponential smoothing on PM2.5 (the AQI itself is a 24
 # GET OUT (danger, node alarm 2) needs BOTH: gas seen on the camera (BOS) AND one of the
 # confirming sensors at CONFIRM_AT or worse. Either alone = attention (one chirp, yellow).
 # No reading (warming up / offline) from the confirming sensors does not confirm.
-CONFIRM_METRICS = ("co", "ch4_ratio")
+CONFIRM_METRICS = ("co", "ch4_lel")
 CONFIRM_AT = "attention"
 
 # Exception: sustained CO reaches GET OUT on its own, scaled by concentration and time.
@@ -622,6 +642,10 @@ def ingest():
             dev["ema"]["pm25"] = metrics["pm25"]
         if "co" in metrics:
             update_co_dose(dev, metrics["co"], now)
+        if "ch4_ratio" in metrics:
+            r = metrics["ch4_ratio"]
+            # numbers become % LEL; "warming" and null (sensor not fitted) pass through
+            metrics["ch4_lel"] = ch4_lel_from_ratio(r) if isinstance(r, (int, float)) else r
         dev.update(room=room, kind=d.get("kind"), ip=d.get("ip") or request.remote_addr,
                    stream=d.get("stream"), streaming=d.get("streaming"),
                    local_level=d.get("local_level"), sensor_ok=d.get("sensor_ok"),

@@ -5,7 +5,7 @@ import { FALLBACK_THRESHOLDS, meta } from './sensorMeta'
 // ?demo data for the Room and Sensor screens (the Figma frames' example data, no hub).
 //   Room 112:3204          ?demo=clear&screen=room&room=kids_bedroom
 //   Room offline 112:2720  ?demo=clear&screen=room&room=kids_bedroom&offline=1
-//   Methane 6:339          ?demo=clear&screen=sensor&room=kitchen&metric=ch4_ratio
+//   Methane 6:339          ?demo=clear&screen=sensor&room=kitchen&metric=ch4_lel
 //   Stuffiness 6:454       ?demo=clear&screen=sensor&room=kids_bedroom&metric=co2
 //   Elevated 22:1406       ?demo=attention&screen=sensor&room=kids_bedroom&metric=co2
 //   CO with a gap 22:1519  ?demo=clear&screen=sensor&room=utility_room&metric=co
@@ -80,27 +80,17 @@ function curve(keys: Key[]) {
   }
 }
 
-/** 6:339 drew methane in % LEL; map it onto the hub's ratio so the bands are crossed at the same times */
-function lelToRatio(p: number) {
-  const pts: Key[] = [[0, 1.0], [1, 1.2], [10, 1.5], [20, 2.0], [40, 3.0]]
-  for (let i = 0; i < pts.length - 1; i++) {
-    const [a, va] = pts[i]
-    const [b, vb] = pts[i + 1]
-    if (p <= b) return va + ((p - a) / (b - a)) * (vb - va)
-  }
-  return 3
-}
 
 const min = (m: number) => m / 60
 
 function fixture(roomId: string, metric: string, room: HubRoom | undefined): Fixture | null {
   const level = room?.metrics.find((m) => m.key === metric)?.level
-  if (roomId === 'kitchen' && metric === 'ch4_ratio' && level !== 'danger') {
+  if (roomId === 'kitchen' && metric === 'ch4_lel' && level !== 'danger') {
     const lel: [number, number][] = [
       [60, 0], [43.4, 0], [42.6, 2.5], [41.8, 10], [40.6, 20], [39.1, 30], [37.4, 37.4], [36.9, 38], [36.2, 37.6],
       [34.4, 33], [30.3, 20], [26.4, 10], [24.6, 5.5], [23.3, 3.4], [21.3, 2.8], [19.6, 1.6], [17.8, 0.05], [16.5, 0], [0, 0],
     ]
-    return { end: today(15, 38), hours: 1, keys: lel.map(([m, p]) => [min(m), lelToRatio(p)]), now: 1.0, tip: min(36.9) }
+    return { end: today(15, 38), hours: 1, keys: lel.map(([m, p]) => [min(m), p]), now: 0, tip: min(36.9) }
   }
   if (roomId === 'kids_bedroom' && metric === 'co2' && level === 'attention') {
     return {
@@ -137,8 +127,8 @@ export function demoSeries(roomId: string, metric: string, hours: number, room: 
   const f = fixture(roomId, metric, room)
   const live = room?.metrics.find((m) => m.key === metric)?.value ?? null
   const end = f?.end ?? Date.now() / 1000
-  const base = live ?? (metric === 'co2' ? 620 : metric === 'ch4_ratio' ? 1 : 2)
-  const amp = metric === 'ch4_ratio' ? 0.02 : Math.max(0.6, base * 0.04)
+  const base = live ?? (metric === 'co2' ? 620 : metric === 'ch4_lel' ? 0 : 2)
+  const amp = metric === 'ch4_lel' ? 0.15 : Math.max(0.6, base * 0.04)
   const quiet = (h: number) => base + amp * (Math.sin(h * 0.9) * 0.6 + Math.sin(h * 0.23 + 1) * 0.4)
   const at = f ? curve(f.keys) : quiet
   const span = f ? f.keys[0][0] : Infinity

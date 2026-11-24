@@ -121,7 +121,7 @@ export type HubLink = {
 
 // The six cards on the room screen, in the design's order
 export const CARDS: { key: string; name: string; detail: string; unit: string; color: string; decimals: number }[] = [
-  { key: 'ch4_ratio', name: 'Natural gas', detail: 'Methane · vs clean-air baseline', unit: '× baseline', color: '#fdd107', decimals: 2 },
+  { key: 'ch4_lel', name: 'Natural gas', detail: 'Methane · % of the lower explosive limit', unit: '% LEL', color: '#fdd107', decimals: 0 },
   { key: 'co', name: 'Carbon monoxide', detail: 'CO', unit: 'ppm', color: '#fd6c04', decimals: 0 },
   { key: 'co2', name: 'Stuffiness', detail: 'CO₂', unit: 'ppm', color: '#0166f4', decimals: 0 },
   { key: 'voc', name: 'Chemical fumes', detail: 'VOC index · 100 = your home’s usual', unit: '', color: '#6c3123', decimals: 0 },

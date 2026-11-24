@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { CLOUD } from '../../cloud'
 import type { HubRoom } from '../../hub'
 import { Icon } from '../../kiosk/ui'
+import { backOnNest, markOffNest } from '../../sim'
 import type { PhoneProps, PhoneRoute } from '../routes'
 import { BigButton, HomeIndicator, IconButton, StatusBar } from '../ui'
 import { birdOnline, DEMO_CHIP, flowRoom, methane } from './helpData'
@@ -31,9 +32,14 @@ function LiftBird({ go, back, demo, route, room }: PhoneProps & { route: LeakRou
       : !online
         ? `${name} offline`
         : `${name} connected · ${reading ? reading.text : 'warming up'}`
+  // Lifting the bird off its nest (simulated until the birds run on batteries)
+  useEffect(() => {
+    if (!demo && room) markOffNest(room.id)
+  }, [demo, room?.id])
+
   const tips = [
     'Hold the bird out in front of you at chest height',
-    `Walk slowly, readings update ${CLOUD && !demo ? 'about every 2 seconds' : 'every second'}`,
+    'Walk slowly: readings update every second',
     'Methane rises, so check high spots too',
   ]
 
@@ -41,7 +47,7 @@ function LiftBird({ go, back, demo, route, room }: PhoneProps & { route: LeakRou
     <div className="flex h-full flex-col">
       <StatusBar />
       <div className="flex shrink-0 items-center justify-between px-4">
-        <IconButton icon="x" label="Close" onClick={back} />
+        <IconButton icon="x" label="Close" onClick={() => { backOnNest(); back() }} />
         <p className="text-[12.5px] leading-4 text-muted">Step 1 of 2</p>
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
@@ -51,7 +57,7 @@ function LiftBird({ go, back, demo, route, room }: PhoneProps & { route: LeakRou
               <Icon name="phelp-bird" w={173.591} h={108.524} className="text-[#748176]" />
               <h1 className="text-[22px] leading-[28px] font-semibold text-ink">Time to leave the nest</h1>
               <p className="max-w-[300px] text-[14px] leading-[18px] text-[#66775f]">
-                Carry the Canary on its cable or an extension to find where the gas is strongest. Unplug it only if it has a power bank.
+                Use the Canary to track down where the gas is strongest.
               </p>
               <div className="pt-[6px]">
                 <p className="flex items-center gap-2 rounded-[20px] bg-sidebar px-[14px] py-[9px] text-[14px] leading-[18px] font-semibold text-ink">
@@ -144,7 +150,7 @@ function Camera({ back, demo, room }: PhoneProps & { room: HubRoom | null }) {
         <StatusBar dark />
       </div>
       <div className="relative flex shrink-0 items-center justify-between px-4">
-        <IconButton icon="x" label="Close camera" onClick={back} dark />
+        <IconButton icon="x" label="Close camera" onClick={() => { backOnNest(); back() }} dark />
       </div>
 
       <div className="relative flex min-h-0 flex-1 flex-col items-center justify-center px-8">

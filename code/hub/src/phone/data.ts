@@ -10,8 +10,8 @@ import { FALLBACK_THRESHOLDS } from '../kiosk/screens/sensorMeta'
 //  - opened from the hub on the home network (?phone): the hub's own endpoints
 // Same shapes either way, so the screens don't care.
 
-const UNITS: Record<string, string> = { ch4_ratio: 'x baseline', co: 'ppm', co2: 'ppm', voc: '', nox: '', pm25: 'µg/m³' }
-const PEAK = new Set(['co', 'ch4_ratio']) // a short spike must stay visible: keep the bucket's peak
+const UNITS: Record<string, string> = { ch4_lel: '% LEL', co: 'ppm', co2: 'ppm', voc: '', nox: '', pm25: 'µg/m³' }
+const PEAK = new Set(['co', 'ch4_lel']) // a short spike must stay visible: keep the bucket's peak
 
 /** One metric in one room over the last `hours`, bucketed like the hub's /api/history */
 export async function fetchHistory(link: HubLink, room: string, metric: string, hours: number, buckets = 180): Promise<Series> {

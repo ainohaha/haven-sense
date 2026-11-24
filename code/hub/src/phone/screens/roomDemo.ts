@@ -9,8 +9,7 @@ import type { Thresholds } from '../../kiosk/screens/sensorMeta'
 //   Full screen 71:3911        ?demo=clear&screen=sensorFull          (landscape, 852 x 393)
 //   Offline room               ?demo=offline&screen=room&room=utility_room
 //   Camera states              &camera=home (cloud build: picture only at home) or &camera=privacy
-// The design draws methane in % LEL; the real sensor gives a ratio to the clean-air baseline,
-// so the % LEL numbers only ever appear here.
+// Methane is in % LEL, as the hub reports it.
 
 export const DEMO_PHOTO = '/haven/room-x-kids-bedroom.jpg'
 
@@ -37,11 +36,11 @@ export function demoRoom(room: HubRoom | undefined): HubRoom | undefined {
   return {
     ...room,
     level: 'danger',
-    worst: 'ch4_ratio',
+    worst: 'ch4_lel',
     temp: 26.4,
     humidity: 40,
     metrics: room.metrics.map((m) =>
-      m.key === 'ch4_ratio'
+      m.key === 'ch4_lel'
         ? { ...m, value: DESIGN_METHANE.value, display: DESIGN_METHANE.display, unit: DESIGN_METHANE.unit, level: 'danger', status: 'Danger' }
         : m,
     ),
@@ -49,7 +48,7 @@ export function demoRoom(room: HubRoom | undefined): HubRoom | undefined {
 }
 
 /** The design's methane numbers are % LEL: is this the screen that shows them? */
-export const isDesignMethane = (demo: boolean, room: string, metric: string) => demo && room === DESIGN_ROOM && metric === 'ch4_ratio'
+export const isDesignMethane = (demo: boolean, room: string, metric: string) => demo && room === DESIGN_ROOM && metric === 'ch4_lel'
 
 // ---------------------------------------------------------------- series
 

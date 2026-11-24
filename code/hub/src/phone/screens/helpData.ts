@@ -25,12 +25,12 @@ export function birdOnline(r: HubRoom): boolean {
 
 export type Reading = { text: string; status: string; color: string; name: string } | null
 
-/** A live reading of the room ("1.24× baseline", "42 ppm") with its level; methane by default */
-export function methane(r: HubRoom | null, key = 'ch4_ratio'): Reading {
+/** A live reading of the room ("24% LEL", "42 ppm") with its level; methane by default */
+export function methane(r: HubRoom | null, key = 'ch4_lel'): Reading {
   const m = r?.metrics.find((x) => x.key === key)
   if (!r || !m || m.value == null) return null
   const band = bandOfLevel(m.level)
-  const unit = key === 'ch4_ratio' ? '× baseline' : m.unit ? ` ${m.unit}` : ''
+  const unit = m.unit ? ` ${m.unit}` : ''
   return { text: `${m.display}${unit}`, status: m.status || 'Clear', color: band ? BAND_TEXT[band] : C.secondary, name: m.name }
 }
 

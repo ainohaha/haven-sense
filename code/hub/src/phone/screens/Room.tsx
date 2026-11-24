@@ -13,7 +13,7 @@ import { DEMO_PHOTO, demoRoom } from './roomDemo'
 // shows a calm note in its place. Offline room: tiles greyed with n/a, like the hub screen.
 
 // Level bar colour of a Clear tile (the design's "Sensor tile/Mobile" fills)
-const BAR: Record<string, string> = { ch4_ratio: '#fdd107', co: '#ff7919', co2: '#0166f4', voc: '#6c3123', nox: '#8a38f5', pm25: '#2c352e' }
+const BAR: Record<string, string> = { ch4_lel: '#fdd107', co: '#ff7919', co2: '#0166f4', voc: '#6c3123', nox: '#8a38f5', pm25: '#2c352e' }
 
 type TileView = { key: string; name: string; chem: string; value: string; unit: string; band: Band | null; status: string; color: string; bar: string; fill: number }
 

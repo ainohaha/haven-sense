@@ -17,7 +17,7 @@ PATH = os.path.expanduser(os.environ.get("HAVEN_HISTORY", "~/.haven/history.sqli
 READINGS_EVERY_S = 10
 KEEP_DAYS = 30
 # Gas readings keep their peak in a bucket (a short spike must stay visible); the rest average
-PEAK_METRICS = {"co", "ch4_ratio"}
+PEAK_METRICS = {"co", "ch4_lel"}
 
 
 class Store:

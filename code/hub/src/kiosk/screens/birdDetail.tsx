@@ -1,4 +1,5 @@
 import { useEffect, useState, type ReactNode } from 'react'
+import { simPower } from '../../sim'
 import { usePoll, type Bird, type SelfTestRecord, type SelfTestResult } from '../api'
 import { TextField } from '../Keyboard'
 import type { ScreenProps } from '../routes'
@@ -215,8 +216,8 @@ function Health({ bird: b, onClip }: { bird: Bird; onClip: (() => void) | null }
   const offline = b.status === 'offline'
   const rows: [string, string][] = [
     ['Signal', b.bars == null || b.rssi == null ? 'No signal' : `${b.bars} of 4 bars · ${dbm(b.rssi)}`],
-    // mains powered: the hub has no battery level to show
-    ['Battery', b.battery == null ? 'Plugged in' : `${Math.round(b.battery)}%`],
+    // simulated until the birds report a battery level (src/sim.ts)
+    ['Battery', `${Math.round(b.battery ?? simPower(b.room).pct)}%`],
     ['Last offline', offline ? 'Offline now' : b.last_offline ? `${dayTime(b.last_offline[0])} – ${dayTime(b.last_offline[1])}` : 'None in the last 30 days'],
     ['Firmware', firmware(b)],
     ['Installed', b.installed ? fullDay(b.installed) : 'Unknown'],

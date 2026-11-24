@@ -25,21 +25,21 @@ type HavenEvent = {
 type Alert = { title: string; body: string; tag: string; urgent: boolean };
 
 const NAME: Record<string, string> = {
-  co: "Carbon monoxide", ch4_ratio: "Methane", co2: "Stuffiness", voc: "Chemical fumes",
+  co: "Carbon monoxide", ch4_lel: "Methane", co2: "Stuffiness", voc: "Chemical fumes",
   nox: "Combustion fumes", pm25: "Fine particles", co_exposure: "Carbon monoxide",
 };
 
-// "2.4× baseline" / "120 ppm" from the level event's reading (metric, value)
+// "24% LEL" / "120 ppm" from the level event's reading (metric, value)
 function reading(metric: unknown, value: unknown): string | null {
   if (typeof value !== "number") return null;
-  if (metric === "ch4_ratio") return `${value.toFixed(1)}× baseline`;
+  if (metric === "ch4_lel") return `${Math.round(value)}% LEL`;
   if (metric === "co" || metric === "co2") return `${Math.round(value)} ppm`;
   if (metric === "pm25") return `${value.toFixed(0)} µg/m³`;
   return null;
 }
 
 const WHAT: Record<string, string> = {
-  co: "carbon monoxide", ch4_ratio: "natural gas", co2: "CO2", voc: "chemical fumes",
+  co: "carbon monoxide", ch4_lel: "natural gas", co2: "CO2", voc: "chemical fumes",
   nox: "combustion fumes", pm25: "fine particles", plume: "gas seen on the camera",
 };
 
@@ -50,7 +50,7 @@ export function alertFor(ev: HavenEvent): Alert | null {
   if (ev.kind === "level") {
     const level = String(ev.data.level), prev = String(ev.data.previous);
     if (level === "danger") {
-      // Lock screen design: "Methane: Danger in Kid's bedroom" / "2.4× baseline and rising. Leave the house now. ..."
+      // Lock screen design: "Methane: Danger in Kid's bedroom" / "24% LEL and rising. Leave the house now. ..."
       const metric = ev.data.metric ?? (ev.data.confirmed_by === "co_exposure" ? "co" : ev.data.confirmed_by);
       const name = NAME[String(metric)] ?? "Gas";
       const r = reading(metric, ev.data.value);

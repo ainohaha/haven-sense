@@ -198,7 +198,7 @@ export function Sensor(props: PhoneProps & { route: PhoneRoute }) {
     const axis = yAxis(metric, thr, values)
     return {
       thresholds: thr, axis, unit,
-      tick: (v) => `${fmtTick(v, axis.step)}${metric === 'ch4_ratio' ? '×' : ''}`,
+      tick: (v) => `${fmtTick(v, axis.step)}${metric === 'ch4_lel' ? '%' : ''}`,
       line: (b, v) => `${BAND_LABEL[b]} ${thresholdText(v, metric)}`,
       value: (v) => fmt(v, metric),
     }

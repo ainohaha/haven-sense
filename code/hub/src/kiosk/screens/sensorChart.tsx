@@ -215,7 +215,7 @@ export function SensorChart({ metric, points, gaps, thresholds: thr, since, unti
       {ax.ticks.map((v) => (
         <p key={v} className="absolute left-[592px] text-[11px] leading-[14px] whitespace-nowrap" style={{ top: yT(v) - 7, color: C.faint }}>
           {fmtTick(v, ax.step)}
-          {metric === 'ch4_ratio' ? '×' : ''}
+          {metric === 'ch4_lel' ? '%' : ''}
         </p>
       ))}
       {ticks.map((tk) => (

@@ -27,7 +27,7 @@ export function Home({ link, go }: PhoneProps) {
     const key = metricKey(r)
     const m = r.metrics.find((x) => x.key === key)
     if (!m || m.value == null) return r.worst === 'plume' ? 'gas seen on camera' : null
-    const reading = key === 'ch4_ratio' ? `${m.value.toFixed(1)}× baseline` : `${m.display}${m.unit ? ` ${m.unit}` : ''}`
+    const reading = `${m.display}${m.unit ? ` ${m.unit}` : ''}`
     const t = trend(`${r.id}:${key}`, m.value)
     return t === 'steady' ? reading : `${reading} and ${t}`
   }
@@ -75,7 +75,7 @@ export function metricKey(r: HubRoom): string | null {
   return k === 'co_exposure' ? 'co' : k
 }
 
-const NAMES: Record<string, string> = { ch4_ratio: 'Methane', co: 'Carbon monoxide', co2: 'Stuffiness', voc: 'Chemical fumes', nox: 'Combustion fumes', pm25: 'Fine particles' }
+const NAMES: Record<string, string> = { ch4_lel: 'Methane', co: 'Carbon monoxide', co2: 'Stuffiness', voc: 'Chemical fumes', nox: 'Combustion fumes', pm25: 'Fine particles' }
 
 export function sensorName(r: HubRoom) {
   if (r.worst === 'plume' && !r.confirmedBy) return 'Possible gas'

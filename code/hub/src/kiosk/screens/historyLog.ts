@@ -4,11 +4,11 @@ import { sentence } from '../ui'
 // The History log: turns the hub's events (GET /api/events, newest first) into the design's
 // rows ("Methane rising", "Alarm silenced" ...), the filters, day groups and the CSV export.
 
-export type FilterKey = 'all' | 'ch4_ratio' | 'co' | 'co2' | 'voc' | 'nox' | 'pm25' | 'actions'
+export type FilterKey = 'all' | 'ch4_lel' | 'co' | 'co2' | 'voc' | 'nox' | 'pm25' | 'actions'
 export type SensorKey = Exclude<FilterKey, 'all' | 'actions'>
 
 export const SENSORS: { key: SensorKey; label: string; noun: string; color: string }[] = [
-  { key: 'ch4_ratio', label: 'Methane', noun: 'methane', color: 'var(--color-gas)' },
+  { key: 'ch4_lel', label: 'Methane', noun: 'methane', color: 'var(--color-gas)' },
   { key: 'co', label: 'Carbon monoxide', noun: 'carbon monoxide', color: 'var(--color-co)' },
   { key: 'co2', label: 'Stuffiness', noun: 'stuffiness', color: 'var(--color-co2)' },
   { key: 'voc', label: 'Chemical fumes', noun: 'chemical fume', color: 'var(--color-voc)' },
@@ -73,12 +73,12 @@ function metricOf(e: LogEvent): string | null {
   return k === 'co_exposure' ? 'co' : k
 }
 
-/** "2.4× baseline", "1,240 ppm", "41 µg/m³" (level events carry a value once the hub sends one) */
+/** "24% LEL", "1,240 ppm", "41 µg/m³" (level events carry a value once the hub sends one) */
 export function valueText(metric: string | null, v: unknown): string | null {
   if (typeof v !== 'number' || !Number.isFinite(v)) return null
   switch (metric) {
-    case 'ch4_ratio':
-      return `${v.toFixed(1)}× baseline`
+    case 'ch4_lel':
+      return `${Math.round(v)}% LEL`
     case 'co':
     case 'co2':
       return `${Math.round(v).toLocaleString('en-US')} ppm`
@@ -148,16 +148,16 @@ export function toRows(events: LogEvent[], rooms: Record<string, string>, device
           : lvl === 'attention' ? `${name} elevated`
           : `${name} rising`
         row = {
-          ...base, type: 'reading', filter: metric === 'plume' ? 'ch4_ratio' : sensor?.key ?? null, title,
+          ...base, type: 'reading', filter: metric === 'plume' ? 'ch4_lel' : sensor?.key ?? null, title,
           detail: join(valueText(metric, e.value), roomName), status: STATUS[lvl as 'clear' | 'fair' | 'attention' | 'danger'],
         }
         break
       }
       case 'plume':
-        row = { ...base, type: 'reading', filter: 'ch4_ratio', title: 'Gas seen on camera', detail: join('Camera', roomName), status: STATUS.attention }
+        row = { ...base, type: 'reading', filter: 'ch4_lel', title: 'Gas seen on camera', detail: join('Camera', roomName), status: STATUS.attention }
         break
       case 'plume_clear':
-        row = { ...base, type: 'reading', filter: 'ch4_ratio', title: 'Camera view clear', detail: join('Camera', roomName), status: STATUS.clear }
+        row = { ...base, type: 'reading', filter: 'ch4_lel', title: 'Camera view clear', detail: join('Camera', roomName), status: STATUS.clear }
         break
       case 'hush':
         row = action('Alarm silenced', join(byText(e.by), roomName))

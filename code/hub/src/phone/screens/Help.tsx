@@ -1,10 +1,10 @@
 import { useState, type ReactNode } from 'react'
-import { Icon } from '../../kiosk/ui'
+import { Icon, Toggle } from '../../kiosk/ui'
 import type { Contacts, HelpStep } from '../data'
-import { tel } from '../data'
+import { loadHelp, tel } from '../data'
 import type { PhoneProps, PhoneRoute } from '../routes'
 import { HomeIndicator, IconButton, StatusBar } from '../ui'
-import { flowRoom, readingsText, recordCall, useContacts } from './helpData'
+import { flowRoom, recordCall, useContacts } from './helpData'
 
 // Get help 31:2899. Every row dials for real (tel:), after noting the call for Help on the way
 // and telling the hub once so the household's other phones get a push. Numbers, names and the
@@ -35,8 +35,16 @@ export function Help({ link, go, back, demo, route }: PhoneProps & { route: Phon
   const [c, update] = useContacts(demo)
   const [editing, setEditing] = useState<string | null>(null)
 
+  // Sharing live readings with responders is simulated: with the toggle on, the first call of an
+  // emergency (or turning it on during one) logs "Live readings shared" for Help on the way.
+  const shareOnce = (on: boolean) => {
+    if (demo || !on) return
+    const h = loadHelp()
+    if (h.steps.length && !h.steps.some((s) => s.kind === 'shared')) recordCall(link, roomId, 'shared', demo)
+  }
   const call = (kind: HelpStep['kind']) => () => {
     recordCall(link, roomId, kind, demo)
+    shareOnce(c.shareReadings)
     if (kind === 'called_911') window.setTimeout(() => go({ name: 'helpOnWay', room: roomId }), 400)
   }
   const form = (key: string) =>
@@ -53,16 +61,6 @@ export function Help({ link, go, back, demo, route }: PhoneProps & { route: Phon
     ) : null
   const addBtn = (key: string) => ({ onAdd: () => setEditing(editing === key ? null : key) })
 
-  const share = async () => {
-    const text = readingsText(r, c.address)
-    recordCall(link, roomId, 'shared', demo)
-    try {
-      if (navigator.share) await navigator.share({ title: 'Haven', text })
-      else window.location.href = `sms:?&body=${encodeURIComponent(text)}`
-    } catch {
-      /* closed the share sheet */
-    }
-  }
 
   return (
     <div className="flex h-full flex-col">
@@ -130,13 +128,16 @@ export function Help({ link, go, back, demo, route }: PhoneProps & { route: Phon
           <div className="flex items-center gap-6 border-b border-line py-[11px]">
             <div className="flex min-w-0 flex-1 flex-col gap-[2px]">
               <p className="text-[14.5px] leading-[18px] font-medium text-ink">Share live readings with responders</p>
-              <p className="text-[12.5px] leading-4 text-muted">Sends the readings and your address in a message</p>
+              <p className="text-[12.5px] leading-4 text-muted">They see the bird’s readings and the spot you marked</p>
             </div>
-            <button aria-label="Share readings" onClick={share} className="-m-[2px] flex size-11 shrink-0 items-center justify-center">
-              <span className="flex size-10 items-center justify-center rounded-full bg-sidebar text-ink">
-                <Icon name="settings-share" size={18} />
-              </span>
-            </button>
+            <Toggle
+              label="Share live readings with responders"
+              on={c.shareReadings}
+              onChange={(v) => {
+                update({ shareReadings: v })
+                shareOnce(v)
+              }}
+            />
           </div>
 
           {!c.address && (

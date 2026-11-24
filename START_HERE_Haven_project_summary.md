@@ -201,7 +201,8 @@ The phone app now follows the Figma "Mobile - iPhone 16" page: Home (clear, atte
 - Cloud build (Supabase): sign in, live data from anywhere. At home, `http://10.42.0.1:5000/?phone` opens the same app straight from the hub, with no sign-in and with the camera picture.
 - Calls are real `tel:` links. 911 is always there; gas, electric, emergency contact, technician and the home address are entered once in Settings and stay on that phone.
 - Before using it with the cloud: re-run `code/cloud/schema.sql` (the end of the file adds the chart function and the new phone commands; safe to run again) and redeploy the `notify` function.
-- Not possible with the current hardware or data: battery and nest (birds are mains powered), responder arrival times, streaming readings to responders.
+- Simulated in the UI for how the product will work (src/sim.ts and the Help screens): bird battery and nest (the prototype birds are mains powered), and sharing live readings with responders (a toggle that logs the step). Responder arrival times are not shown.
+- Methane is shown in % LEL everywhere. The hub estimates it from the sensor's ratio to clean air (`ch4_lel_from_ratio` in haven_hub.py: 1.2x = 1 %, 1.5x = 10 %, 2.0x = 20 % LEL, the same alarm limits as before) until a calibrated sensor reports % LEL.
 
 ## 5. History (short)
 

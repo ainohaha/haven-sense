@@ -74,8 +74,9 @@ export function Birds({ link, go, demo }: PhoneProps & { route: PhoneRoute }) {
 export function birdLine(b: PhoneBird): { text: string; color: string } {
   const code = b.code ?? 'Canary bird'
   if (!b.online) return { text: `${code} · Offline`, color: PC.elevatedText }
-  if (b.bars == null) return { text: `${code} · Online`, color: 'var(--color-muted)' }
-  return { text: `${code} · Online · ${signalWord(b.bars).toLowerCase()} signal`, color: b.bars <= 1 ? PC.elevatedText : 'var(--color-muted)' }
+  if (!b.power.onNest) return { text: `${code} · Off nest · with you`, color: 'var(--color-fair)' }
+  if (b.bars != null && b.bars <= 1) return { text: `${code} · On nest · weak signal`, color: PC.elevatedText }
+  return { text: `${code} · On nest${b.power.charging ? ' · charging' : ''}`, color: 'var(--color-muted)' }
 }
 
 function BirdRow({ bird, onClick }: { bird: PhoneBird; onClick: () => void }) {
@@ -94,7 +95,7 @@ function BirdRow({ bird, onClick }: { bird: PhoneBird; onClick: () => void }) {
       <span className="flex shrink-0 flex-col items-end gap-1">
         {(!bird.online || bird.bars != null) && <SignalBars bars={bird.online ? bird.bars : 0} />}
         <span className="text-[12.5px] leading-4 whitespace-nowrap" style={{ color: PC.secondary }}>
-          {bird.online ? 'Plugged in' : 'No signal'}
+          {bird.online ? `${bird.power.pct}%` : 'No signal'}
         </span>
       </span>
       <Icon name="chevron-right" size={18} className="text-[#a3a8a2]" />
