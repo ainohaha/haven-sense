@@ -759,6 +759,15 @@ def apply_command(kind, target, args, by="phone"):
             return False, {"error": "no camera for that device"}
         cam.reref = True
         return True, {}
+    # The phone app's bird and emergency actions run through the same endpoints as the hub screen
+    routes = {"selftest": ("POST", f"/api/birds/{target}/selftest", {}),
+              "rename": ("PATCH", f"/api/rooms/{target}", {"name": args.get("name"), "icon": args.get("icon")}),
+              "emergency": ("POST", "/api/emergency", {"room": target or None, "by": by})}
+    if kind in routes:
+        method, path, body = routes[kind]
+        r = app.test_client().open(path, method=method, json=body)
+        out = r.get_json(silent=True) or {}
+        return r.status_code < 400, out
     return False, {"error": f"unknown command {kind}"}
 
 

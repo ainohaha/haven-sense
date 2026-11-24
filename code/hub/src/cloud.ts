@@ -116,7 +116,7 @@ export function useCloudData(session: Session | null) {
 }
 
 // ---- commands to the hub (it picks them up within ~2 s; refused if older than 2 min) ----
-export async function sendCommand(home: string | null, kind: 'hush' | 'unhush' | 'privacy' | 'reref', target: string,
+export async function sendCommand(home: string | null, kind: 'hush' | 'unhush' | 'privacy' | 'reref' | 'selftest' | 'rename' | 'emergency', target: string,
   args: Record<string, unknown> = {}): Promise<string | null> {
   if (!supabase || !home) return 'Not connected'
   const { error } = await supabase.from('commands').insert({ home_id: home, kind, target, args })
