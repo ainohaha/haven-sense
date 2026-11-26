@@ -26,6 +26,18 @@ def test_direction(name):
     assert seen[want] / sum(seen.values()) > 0.9, seen
 
 
+def test_draft_already_blowing_while_learning():
+    """A vent that was on when the hub started: the scene is learned with the draft in it."""
+    sc = scenes.Scene("warm_rising", fps=10)
+    det = bos.BOSDetector()
+    seen = collections.Counter()
+    for i in range(300):
+        a = det.process(sc.frame(i / 10 + 8.0), now=i / 10)["airflow"]
+        if a.get("active"):
+            seen[a["words"]] += 1
+    assert seen and set(seen) == {"rising"}, seen
+
+
 @pytest.mark.parametrize("name", ["still", "walker", "hand_wave", "shadow_drift", "lights", "bump"])
 def test_quiet(name):
     assert not run(name)

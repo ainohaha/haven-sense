@@ -18,6 +18,7 @@ Only measured values come out of here: when there is not enough coherent motion,
 (active = False) rather than guessing.
 """
 
+import collections
 import math
 
 import cv2
@@ -25,7 +26,7 @@ import numpy as np
 
 DEFAULTS = {
     "scale": 0.5,             # work at half resolution (enough for eddies of a few px)
-    "min_ratio": 0.5,         # pixels whose shift is at least this share of their noise threshold count
+    "min_ratio": 1.0,         # pixels changing at least this many times the noise floor count
     "grid": 4,                # the view is split into grid x grid cells for the arrows
     "tau_s": 1.5,             # smoothing time
     "min_cover": 0.04,        # share of the view with tracked motion needed
@@ -34,6 +35,8 @@ DEFAULTS = {
     "hold_s": 1.0,            # must hold this long before it is reported
     "max_dt_s": 0.6,          # frames further apart than this are not compared
     "cell_min_px": 20,        # tracked pixels a cell needs for its own arrow
+    "lag_s": 0.5,             # compare each frame with the one this long before
+    "min_floor_px": 0.03,     # smallest noise floor, px
 }
 
 
@@ -58,6 +61,7 @@ class AirflowTracker:
         self.cells = None         # grid x grid x 3: smoothed vx, vy, weight
         self.ok_since = None
         self.last_t = None
+        self.frames = collections.deque()   # (time, normalised frame) for the last 2 x lag_s
 
     def pause(self):
         """Something solid is moving in front of the camera, or the view changed: no reading."""
@@ -66,20 +70,39 @@ class AirflowTracker:
         self.coh *= 0.5
         self.cover *= 0.5
 
-    def update(self, flow, thr_px, valid_px, now):
-        """flow: the frame's refraction shift against the reference (H x W x 2, px);
-        thr_px: each pixel's noise threshold (px); valid_px: pixels that may be used."""
+    def update(self, lcn, valid_px, now, flow_fn):
+        """lcn: this frame after bos.py's contrast normalisation; valid_px: pixels that may be
+        used (no solid object); flow_fn(a, b): dense optical flow from image a to image b.
+
+        The refraction is measured against the frame from LAG_S earlier, not against the learned
+        reference: everything that stays put cancels (including a reference learned while a vent
+        was already blowing, which is blurred), and the pattern of change still moves with the air."""
         p = self.p
-        mag = np.hypot(flow[..., 0], flow[..., 1])
-        ratio = np.where(valid_px, mag / np.maximum(thr_px, 1e-6), 0.0).astype(np.float32)
+        self.frames.append((now, lcn))
+        while self.frames and now - self.frames[0][0] > 2 * p["lag_s"]:
+            self.frames.popleft()
+        old = next((f for t, f in self.frames if now - t <= p["lag_s"] + 0.05), None)
+        if old is None or old is lcn:
+            self.last_t = now
+            return
+        d = flow_fn(old, lcn)
+        mag = np.hypot(d[..., 0], d[..., 1])
+        vals = mag[valid_px]
+        if vals.size < 100:
+            self.last_t = now
+            return
+        # noise floor from the quiet part of the view (the lower quarter of all pixels)
+        floor = max(p["min_floor_px"], 2.5 * float(np.percentile(vals, 25)))
+        ratio = np.where(valid_px, mag / floor, 0.0).astype(np.float32)
         ratio = cv2.GaussianBlur(ratio, (0, 0), 1.2)
         small = cv2.resize(ratio, None, fx=p["scale"], fy=p["scale"], interpolation=cv2.INTER_AREA)
         valid = cv2.resize(valid_px.astype(np.uint8), small.shape[::-1], interpolation=cv2.INTER_NEAREST) > 0
         active = (small >= p["min_ratio"]) & valid
-        img = np.clip(small * 80.0, 0, 255).astype(np.uint8)
+        img = np.clip(small * 60.0, 0, 255).astype(np.uint8)
 
         prev, self.prev = self.prev, (now, img, active)
         if prev is None or not (0 < now - prev[0] <= p["max_dt_s"]):
+            self.last_t = now
             return
         dt = now - prev[0]
         v = cv2.calcOpticalFlowFarneback(prev[1], img, None, 0.5, 2, 13, 3, 5, 1.1, 0)

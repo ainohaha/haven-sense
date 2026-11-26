@@ -150,6 +150,11 @@ class BOSDetector:
             self.ref_lcn, cur_lcn, None, pyr_scale=0.5, levels=self.p["flow_levels"],
             winsize=self.p["flow_winsize"], iterations=3, poly_n=5, poly_sigma=1.1, flags=0)
 
+    def _flow_between(self, a, b):
+        return cv2.calcOpticalFlowFarneback(
+            a, b, None, pyr_scale=0.5, levels=self.p["flow_levels"],
+            winsize=self.p["flow_winsize"], iterations=3, poly_n=5, poly_sigma=1.1, flags=0)
+
     def _block_ncc(self, cur_f, flow):
         """Zero-mean normalised cross-correlation per block between the reference and the
         current frame with the measured flow undone (so a refractive shift still matches).
@@ -235,10 +240,12 @@ class BOSDetector:
             return self.status()
 
         cur_f = gray.astype(np.float32)
-        flow = self._flow(self._lcn(gray))
+        cur_lcn = self._lcn(gray)
+        flow = self._flow(cur_lcn)
         mag = np.hypot(flow[..., 0], flow[..., 1])
         score = np.where(self.usable, self._blocks(mag), 0.0)
         had_prev = self.prev_flow is not None
+        d = None
         if had_prev:
             d = flow - self.prev_flow
             flick = self._blocks(np.hypot(d[..., 0], d[..., 1]))
@@ -328,10 +335,7 @@ class BOSDetector:
             self.airflow.pause()
         else:
             valid_px = self._to_px(usable & ~masked & ~solid, gray.shape) > 0
-            # against the view's typical noise, not each block's: a vent that was already blowing
-            # while the scene was learned has its shimmer counted in its own blocks' noise
-            floor = float(np.median(self.thr[usable])) if n_usable else self.p["min_thresh"]
-            self.airflow.update(flow, np.full(gray.shape, floor, np.float32), valid_px, now)
+            self.airflow.update(cur_lcn, valid_px, now, self._flow_between)
         self.candidates = candidates if (not disturbed and not moving) else np.zeros_like(active)
 
         # ---- confirm / clear ----
