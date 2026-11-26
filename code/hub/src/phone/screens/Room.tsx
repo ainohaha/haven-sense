@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import type { HubRoom } from '../../hub'
 import { Icon, timeOf } from '../../kiosk/ui'
-import { BAND_COLOR, BAND_LABEL, BAND_TEXT, bandOfLevel, C, fmt, meta, ORDER, type Band } from '../../kiosk/screens/sensorMeta'
+import { BAND_COLOR, BAND_LABEL, BAND_TEXT, bandOfLevel, C, fmt, humidityNote, meta, ORDER, particleKey, type Band } from '../../kiosk/screens/sensorMeta'
 import { command } from '../data'
 import type { PhoneProps, PhoneRoute } from '../routes'
 import { BackLink } from '../ui'
@@ -20,9 +20,11 @@ type TileView = { key: string; name: string; chem: string; value: string; unit: 
 function tileView(room: HubRoom, key: string, offline: boolean): TileView {
   const mm = meta(key)
   const m = room.metrics.find((x) => x.key === key)
-  const band = offline || !m ? null : bandOfLevel(m.level)
+  const pk = particleKey(room, key) // PM10 speaks through the Fine particles tile when worse
+  const pm = room.metrics.find((x) => x.key === pk)
+  const band = offline || !pm ? null : bandOfLevel(pm.level)
   const value = offline || m?.value == null ? 'n/a' : m.unit === '% LEL' ? m.display : fmt(m.value, key)
-  const status = offline ? 'Offline' : band ? BAND_LABEL[band] : m?.status || 'No reading'
+  const status = offline ? 'Offline' : band ? BAND_LABEL[band] + (pk !== key ? ' · PM10' : '') : m?.status || 'No reading'
   const color = !band || band === 'clear' ? mm.tile : BAND_TEXT[band]
   const bar = band === 'elevated' || band === 'danger' ? BAND_COLOR[band] : BAR[key] ?? mm.tile
   // the design's shortest fill is 28 of 142 px
@@ -190,6 +192,7 @@ export function Room(props: PhoneProps & { route: PhoneRoute }) {
     .filter(Boolean)
     .join(' | ')
   const keys = ORDER.filter((k) => room.metrics.some((x) => x.key === k))
+  const humid = humidityNote(room)
   const hasCamera = demo || !!room.camera || !!room.streamUrl || !!room.cameraDevice || room.cameraNote != null
   const tiles = keys.map((k) => tileView(room, k, offline))
   const rows: TileView[][] = []
@@ -212,6 +215,7 @@ export function Room(props: PhoneProps & { route: PhoneRoute }) {
             climate && (
               <p className="h-4 shrink-0 text-[14px] leading-[18px] whitespace-nowrap" style={{ color: C.secondary }}>
                 {climate}
+                {humid && <span style={{ color: humid.color }}> · {humid.text}</span>}
               </p>
             )
           )}

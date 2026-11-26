@@ -54,7 +54,7 @@ export function cardReading(r: HubRoom): string | null {
   const m = r.metrics.find((x) => x.key === (key === 'co_exposure' ? 'co' : key))
   if (!m || m.value == null) return null
   if (m.key === 'ch4_lel') return `${Math.round(m.value)}% LEL methane`
-  const chem: Record<string, string> = { co: 'CO', co2: 'CO₂', voc: 'VOC', nox: 'NOₓ', pm25: 'PM2.5' }
+  const chem: Record<string, string> = { co: 'CO', co2: 'CO₂', voc: 'VOC', nox: 'NOₓ', pm25: 'PM2.5', pm10: 'PM10', rh: 'humidity' }
   return `${m.display}${m.unit && m.unit !== '' ? ` ${m.unit}` : ''} ${chem[m.key] ?? ''}`.trim()
 }
 

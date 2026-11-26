@@ -22,7 +22,7 @@ const ROWS: R[] = [
   [at(0, 15, 21), 'reading', 'ch4_lel', 'Methane back to normal', '0% LEL · Kitchen', 'Kitchen', STATUS.clear],
   [at(0, 15, 6), 'action', 'actions', 'Alarm silenced', 'On Haven Hub · Kitchen', 'Kitchen', STATUS.action],
   [at(0, 15, 1), 'reading', 'ch4_lel', 'Methane peaked', '38% LEL · Kitchen', 'Kitchen', STATUS.danger],
-  [at(0, 14, 56), 'reading', 'ch4_lel', 'Methane rising', '8% LEL · Kitchen', 'Kitchen', STATUS.fair],
+  [at(0, 14, 56), 'reading', 'ch4_lel', 'Methane rising', '3% LEL · Kitchen', 'Kitchen', STATUS.fair],
   [at(0, 11, 42), 'reading', 'co', 'Carbon monoxide rising', '18 ppm · Utility room', 'Utility room', STATUS.fair],
   [at(0, 7, 10), 'reading', 'pm25', 'Fine particles elevated', '41 µg/m³ · Kitchen', 'Kitchen', STATUS.attention],
   [at(-1, 22, 15), 'reading', 'co2', 'Stuffiness elevated', '1,240 ppm · Kid’s bedroom', 'Kid’s bedroom', STATUS.attention],

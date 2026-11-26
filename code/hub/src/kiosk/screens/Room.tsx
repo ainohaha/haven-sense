@@ -3,7 +3,7 @@ import type { HubRoom } from '../../hub'
 import type { ScreenProps } from '../routes'
 import { BackLink, Button, timeOf } from '../ui'
 import { DEMO_PHOTO, demoRoom } from './room.demo'
-import { C, fmt, meta, ORDER, tileStatus } from './sensorMeta'
+import { C, fmt, humidityNote, meta, ORDER, tileStatus } from './sensorMeta'
 
 // Room: Kid's bedroom live 112:3204 · Bird offline 112:2720.
 // Left: name, live status with temperature and humidity, the camera. Right: six sensor tiles.
@@ -159,6 +159,7 @@ export function Room(props: ScreenProps & { roomId: string }) {
     .filter(Boolean)
     .join(' | ')
   const keys = ORDER.filter((k) => room.metrics.some((x) => x.key === k))
+  const humid = humidityNote(room)
 
   return (
     <div className="flex h-full min-w-0 flex-1 flex-col pt-[21.5px] pr-[39.7px] pl-[31px]">
@@ -183,6 +184,7 @@ export function Room(props: ScreenProps & { roomId: string }) {
                 {climate && (
                   <p className="self-end text-[15px] leading-5 whitespace-nowrap" style={{ color: C.secondary }}>
                     {climate}
+                    {humid && <span style={{ color: humid.color }}> · {humid.text}</span>}
                   </p>
                 )}
               </div>

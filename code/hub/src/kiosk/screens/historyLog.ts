@@ -87,7 +87,10 @@ export function valueText(metric: string | null, v: unknown): string | null {
     case 'nox':
       return `NOₓ index ${Math.round(v)}`
     case 'pm25':
+    case 'pm10':
       return `${Math.round(v)} µg/m³`
+    case 'rh':
+      return `${Math.round(v)}% humidity`
     default:
       return null
   }
@@ -137,8 +140,9 @@ export function toRows(events: LogEvent[], rooms: Record<string, string>, device
         let metric = metricOf(e)
         if (lvl === 'clear') metric = metric ?? lastMetric.get(room) ?? null
         else lastMetric.set(room, metric)
-        const sensor = SENSORS.find((s) => s.key === metric)
-        const name = sensor?.label ?? 'Air quality'
+        // PM10 files under Fine particles; humidity has no filter of its own (Everything)
+        const sensor = SENSORS.find((s) => s.key === (metric === 'pm10' ? 'pm25' : metric))
+        const name = metric === 'pm10' ? 'Coarse particles' : metric === 'rh' ? 'Humidity' : sensor?.label ?? 'Air quality'
         const up = !SEV.includes(prev) || SEV.indexOf(lvl) > SEV.indexOf(prev)
         const title =
           metric === 'plume' ? (lvl === 'clear' ? 'Camera view clear' : 'Gas seen on camera')

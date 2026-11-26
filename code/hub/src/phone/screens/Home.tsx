@@ -75,7 +75,7 @@ export function metricKey(r: HubRoom): string | null {
   return k === 'co_exposure' ? 'co' : k
 }
 
-const NAMES: Record<string, string> = { ch4_lel: 'Methane', co: 'Carbon monoxide', co2: 'Stuffiness', voc: 'Chemical fumes', nox: 'Combustion fumes', pm25: 'Fine particles' }
+const NAMES: Record<string, string> = { ch4_lel: 'Methane', co: 'Carbon monoxide', co2: 'Stuffiness', voc: 'Chemical fumes', nox: 'Combustion fumes', pm25: 'Fine particles', pm10: 'Coarse particles', rh: 'Humidity' }
 
 export function sensorName(r: HubRoom) {
   if (r.worst === 'plume' && !r.confirmedBy) return 'Possible gas'

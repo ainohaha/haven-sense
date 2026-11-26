@@ -26,7 +26,8 @@ type Alert = { title: string; body: string; tag: string; urgent: boolean };
 
 const NAME: Record<string, string> = {
   co: "Carbon monoxide", ch4_lel: "Methane", co2: "Stuffiness", voc: "Chemical fumes",
-  nox: "Combustion fumes", pm25: "Fine particles", co_exposure: "Carbon monoxide",
+  nox: "Combustion fumes", pm25: "Fine particles", pm10: "Coarse particles", rh: "Humidity",
+  co_exposure: "Carbon monoxide",
 };
 
 // "24% LEL" / "120 ppm" from the level event's reading (metric, value)
@@ -40,7 +41,8 @@ function reading(metric: unknown, value: unknown): string | null {
 
 const WHAT: Record<string, string> = {
   co: "carbon monoxide", ch4_lel: "natural gas", co2: "CO2", voc: "chemical fumes",
-  nox: "combustion fumes", pm25: "fine particles", plume: "gas seen on the camera",
+  nox: "combustion fumes", pm25: "fine particles", pm10: "dust", rh: "humidity",
+  plume: "gas seen on the camera",
 };
 
 // What a phone should say about an event, or null for no alert

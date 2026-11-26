@@ -30,6 +30,6 @@ export function phoneDemoLink(name: string): HubLink {
   const base = demoLink(name === 'attention' || name === 'danger' ? 'clear' : name)
   if (name !== 'attention' && name !== 'danger') return base
   const level = name === 'danger' ? 'danger' : 'attention'
-  const rooms = base.rooms.map((r) => (r.id === 'kids_bedroom' ? setMethane(r, level === 'danger' ? 24 : 12, level) : r))
+  const rooms = base.rooms.map((r) => (r.id === 'kids_bedroom' ? setMethane(r, level === 'danger' ? 24 : 7, level) : r))
   return { ...base, rooms, overall: { ...base.overall!, level, label: level === 'danger' ? 'GET OUT' : 'Attention' } }
 }

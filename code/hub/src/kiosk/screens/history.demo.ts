@@ -19,7 +19,7 @@ const ROWS: R[] = [
   [at(0, 15, 3), 'action', 'actions', 'Alert acknowledged', 'Haven app · iPhone', null, STATUS.action],
   [at(0, 15, 1), 'reading', 'ch4_lel', 'Methane peaked', '38% LEL · Kitchen', 'Kitchen', STATUS.danger],
   [at(0, 14, 58), 'reading', 'ch4_lel', 'Methane reached danger level', '24% LEL · Kitchen', 'Kitchen', STATUS.danger],
-  [at(0, 14, 56), 'reading', 'ch4_lel', 'Methane rising', '8% LEL · Kitchen', 'Kitchen', STATUS.fair],
+  [at(0, 14, 56), 'reading', 'ch4_lel', 'Methane rising', '3% LEL · Kitchen', 'Kitchen', STATUS.fair],
   [at(0, 11, 58), 'reading', 'co', 'Carbon monoxide back to normal', '2 ppm · Utility room', 'Utility room', STATUS.clear],
   [at(0, 11, 42), 'reading', 'co', 'Carbon monoxide rising', '18 ppm · Utility room', 'Utility room', STATUS.fair],
   [at(0, 7, 10), 'reading', 'pm25', 'Fine particles elevated', '41 µg/m³ · Kitchen', 'Kitchen', STATUS.attention],

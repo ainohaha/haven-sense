@@ -127,6 +127,10 @@ export const CARDS: { key: string; name: string; detail: string; unit: string; c
   { key: 'voc', name: 'Chemical fumes', detail: 'VOC index · 100 = your home’s usual', unit: '', color: '#6c3123', decimals: 0 },
   { key: 'nox', name: 'Combustion fumes', detail: 'NOₓ index · 1 = clean air', unit: '', color: '#720db6', decimals: 0 },
   { key: 'pm25', name: 'Fine particles', detail: 'PM2.5', unit: 'µg/m³', color: '#242225', decimals: 1 },
+  // Not tiles of their own (the screens draw the six above): PM10 shows on the Fine particles
+  // tile when it is the worse of the two, humidity next to the temperature
+  { key: 'pm10', name: 'Coarse particles', detail: 'PM10', unit: 'µg/m³', color: '#242225', decimals: 0 },
+  { key: 'rh', name: 'Humidity', detail: 'Relative humidity', unit: '%', color: '#0166f4', decimals: 0 },
 ]
 
 // How a camera plume is named in History
