@@ -51,6 +51,7 @@ from flask import Flask, Response, jsonify, request, send_from_directory
 from bos import BOSDetector
 import registry
 import store
+import ventilation
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
 log = logging.getLogger("haven")
@@ -72,6 +73,8 @@ EVENT_LISTENERS = []
 LAST_ROOM = {}          # room_id -> (level, plume) last seen, to spot changes
 STORE = store.Store()   # local history (charts, History log); works with no internet
 EVENT_LISTENERS.append(STORE.add_event)
+# fresh-air rate per room and room-to-room air movement, from the stored readings (ventilation.py)
+VENT = ventilation.Ventilation(STORE, lambda: list(room_names()))
 CLOUD = None            # the cloud link, when ~/.haven/cloud.env exists
 
 
@@ -356,7 +359,9 @@ class Camera:
                     cluster=self.status["cluster"], max_ratio=round(self.status["max_ratio"], 2),
                     disturbed=self.status["disturbed"], moving=bool(self.status.get("moving")),
                     privacy=self.privacy, occluded=int(self.status.get("occluded", 0)),
-                    recording=bool(self.recording))
+                    recording=bool(self.recording),
+                    # which way warm/cool air (or gas) moves in view; measured only (airflow.py)
+                    airflow=self.status.get("airflow") or {"active": False})
 
 
 def read_mjpeg(url):
@@ -591,6 +596,7 @@ def room_state(room_id, now):
     state["fill"] = fill
     state["worst_metric"] = worst_metric
     state["co_exposure"] = round(co_exposure, 3)   # 1.0 = sustained-CO GET OUT
+    state["ventilation"] = VENT.room(room_id)       # None until there is enough history
     hush = HUSH.get(room_id)
     if hush:
         if now >= hush["until"] or state["alarm"] == 0 or state["alarm"] > hush["level"]:
@@ -1215,6 +1221,18 @@ def emergency():
     return jsonify(ok=True, contact=SETTINGS.get("alerts", {}).get("emergency_contact") or None)
 
 
+@app.get("/api/airflow")
+def airflow_api():
+    """How air moves: each room's fresh-air rate and where its air comes from (from CO2, particles
+    and fumes in the stored readings), plus what each camera sees moving right now."""
+    now = time.time()
+    if VENT.result["at"] is None:
+        VENT.result = ventilation.analyse(STORE, list(room_names()), now)
+    with LOCK:
+        cams = {dev: cam.summary().get("airflow") for dev, cam in CAMERAS.items()}
+    return jsonify({**VENT.result, "cameras": cams})
+
+
 @app.post("/api/system/restart")
 def system_restart():
     """Restart the Pi (needs passwordless sudo for reboot, as set up by pi/setup.sh)."""
@@ -1278,5 +1296,6 @@ def dashboard():
 if __name__ == "__main__":
     import cloud   # Supabase uploader: off unless ~/.haven/cloud.env exists (see code/cloud/README.md)
     CLOUD = cloud.start(snapshot, apply_command, EVENT_LISTENERS)
+    VENT.start()
     # HAVEN_PORT lets you test on a Mac, where port 5000 belongs to AirPlay Receiver
     app.run(host="0.0.0.0", port=int(os.environ.get("HAVEN_PORT", 5000)), threaded=True)

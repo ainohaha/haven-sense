@@ -32,7 +32,7 @@ function room(id: string, name: string, icon: string, code: string, level: Level
     metrics: CARDS.map((c) => metric(c.key, level === 'unknown' ? undefined : vals[c.key], level === 'unknown' ? 'unknown' : c.key === worst ? level : 'clear')),
     devices: [], temp: level === 'unknown' ? null : 26.4, humidity: level === 'unknown' ? null : 40, hushS: 0, privacy: false,
     cameraDevice: null, cameraNote: null, lastSeen: level === 'unknown' ? now - 3600 : now, alertSince: level === 'danger' || level === 'attention' ? now - 240 : null,
-    hushAt: null, hushBy: null, confirmedBy: worst === 'plume' ? 'ch4_lel' : null, coExposure: 0, ...extra,
+    hushAt: null, hushBy: null, confirmedBy: worst === 'plume' ? 'ch4_lel' : null, coExposure: 0, airflow: null, ventilation: null, ...extra,
   }
 }
 

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import type { HubRoom } from '../../hub'
 import { Icon, timeOf } from '../../kiosk/ui'
 import { BAND_COLOR, BAND_LABEL, BAND_TEXT, bandOfLevel, C, fmt, humidityNote, meta, ORDER, particleKey, type Band } from '../../kiosk/screens/sensorMeta'
+import { airLines } from '../../kiosk/airText'
 import { command } from '../data'
 import type { PhoneProps, PhoneRoute } from '../routes'
 import { BackLink } from '../ui'
@@ -193,6 +194,7 @@ export function Room(props: PhoneProps & { route: PhoneRoute }) {
     .join(' | ')
   const keys = ORDER.filter((k) => room.metrics.some((x) => x.key === k))
   const humid = humidityNote(room)
+  const air = airLines(room, link.rooms) // measured only: camera airflow, fresh-air rate, air from other rooms
   const hasCamera = demo || !!room.camera || !!room.streamUrl || !!room.cameraDevice || room.cameraNote != null
   const tiles = keys.map((k) => tileView(room, k, offline))
   const rows: TileView[][] = []
@@ -236,6 +238,20 @@ export function Room(props: PhoneProps & { route: PhoneRoute }) {
               {row.length === 1 && <div className="flex-1" />}
             </div>
           ))}
+        </div>
+      )}
+
+      {air.length > 0 && (
+        <div className="flex flex-col gap-2 pt-1">
+          <p className="text-[11px] leading-[14px] font-medium tracking-[1px] text-muted uppercase">Air movement</p>
+          <div className="flex flex-col rounded-lg bg-card px-[14px] py-1 shadow-lift">
+            {air.map((l, i) => (
+              <div key={i} className={`flex gap-3 py-[10px] text-[14px] leading-[18px] ${i ? 'border-t border-[#e3e1d8]' : ''}`}>
+                <span className="w-[72px] shrink-0 font-semibold text-ink">{l.label}</span>
+                <span className="min-w-0 flex-1 text-[#66775f]">{l.text}</span>
+              </div>
+            ))}
+          </div>
         </div>
       )}
     </div>

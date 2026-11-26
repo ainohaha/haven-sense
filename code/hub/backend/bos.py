@@ -38,6 +38,8 @@ import time
 import cv2
 import numpy as np
 
+from airflow import AirflowTracker
+
 log = logging.getLogger("bos")
 
 DEFAULTS = {
@@ -86,6 +88,7 @@ class BOSDetector:
             raise ValueError(f"unknown BOS parameter(s): {', '.join(sorted(unknown))}")
         self.p = {**DEFAULTS, **(params or {})}
         self.alarm = False
+        self.airflow = AirflowTracker()   # which way warm/cool air or gas moves in view (airflow.py)
         self.reset()
 
     def reset(self, now=None):
@@ -110,6 +113,8 @@ class BOSDetector:
         self.plume_blocks = None
         self.candidates = None        # blocks of clusters that look like gas (shown in the overlay)
         self.ratio_map = None
+        if hasattr(self, "airflow"):
+            self.airflow.reset()
         self.last = {"usable": 0, "active": 0, "cluster": 0, "max_ratio": 0.0, "disturbed": False,
                      "moving": False, "occluded": 0, "masked": 0, "flicker": 0.0, "hit": False,
                      "hidden": False}
@@ -317,6 +322,16 @@ class BOSDetector:
                 cluster, flicker = largest
         disturbed = n_usable > 0 and (n_active + n_solid) / n_usable > p["global_frac"]
         hit = best is not None and not disturbed and not moving
+
+        # ---- airflow: follow how the refraction pattern moves (solid things left out) ----
+        if moving or disturbed:
+            self.airflow.pause()
+        else:
+            valid_px = self._to_px(usable & ~masked & ~solid, gray.shape) > 0
+            # against the view's typical noise, not each block's: a vent that was already blowing
+            # while the scene was learned has its shimmer counted in its own blocks' noise
+            floor = float(np.median(self.thr[usable])) if n_usable else self.p["min_thresh"]
+            self.airflow.update(flow, np.full(gray.shape, floor, np.float32), valid_px, now)
         self.candidates = candidates if (not disturbed and not moving) else np.zeros_like(active)
 
         # ---- confirm / clear ----
@@ -373,7 +388,8 @@ class BOSDetector:
 
     def status(self):
         textured = int(self.textured.sum()) if self.textured is not None else 0
-        return {"phase": self.phase, "alarm": self.alarm, "textured": textured, **self.last}
+        air = self.airflow.summary() if self.phase == "run" else {"active": False}
+        return {"phase": self.phase, "alarm": self.alarm, "textured": textured, "airflow": air, **self.last}
 
     # ---------------------------------------------------------------
     def overlay(self, gray, scale=2):
@@ -396,6 +412,8 @@ class BOSDetector:
             img = img * (1 - heat[..., None] * 0.7) + warm * (heat[..., None] * 0.7)
         img = np.clip(img, 0, 255).astype(np.uint8)
         img = cv2.resize(img, None, fx=scale, fy=scale, interpolation=cv2.INTER_NEAREST)
+        if self.phase == "run" and not self.last.get("moving") and not self.last.get("disturbed"):
+            img = self.airflow.draw(img, scale)
         msg = None
         if self.phase != "run":
             msg = "Learning the still scene..." if self.phase == "ref" else "Measuring normal flicker..."

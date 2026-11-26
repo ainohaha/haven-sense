@@ -6,7 +6,7 @@
 # there, and only then swapped in. If anything fails, the Pi keeps the version it had.
 PI=haventeam@10.42.0.1
 SSHOPT=(-o ControlMaster=auto -o "ControlPath=/tmp/haven-ssh-%r@%h" -o ControlPersist=120 -o ConnectTimeout=5)
-FILES=(backend/haven_hub.py backend/bos.py backend/cloud.py backend/registry.py backend/store.py dist)
+FILES=(backend/haven_hub.py backend/bos.py backend/cloud.py backend/registry.py backend/store.py backend/airflow.py backend/ventilation.py dist)
 PKG="${TMPDIR:-/tmp}/haven_pi_update.tgz"
 done_wait() { rm -f "$PKG" "$PKG.err"; echo; read -r -p "Press Enter to close this window" _; exit "$1"; }
 fail() { echo; echo "STOPPED: $*"; echo "The Pi was not changed: it still runs the version it had."; done_wait 1; }
@@ -44,7 +44,7 @@ rm -rf .incoming && mkdir .incoming
 tar xzf /tmp/haven_update.tgz -C .incoming
 test -f .incoming/dist/index.html
 python3 -c "import ast, sys; [ast.parse(open(f).read(), f) for f in sys.argv[1:]]" .incoming/backend/*.py
-grep -q hush_room .incoming/backend/haven_hub.py && grep -q watch_whole_view .incoming/backend/bos.py && grep -q set_backlight .incoming/backend/registry.py && grep -q "class Store" .incoming/backend/store.py
+grep -q hush_room .incoming/backend/haven_hub.py && grep -q watch_whole_view .incoming/backend/bos.py && grep -q set_backlight .incoming/backend/registry.py && grep -q "class Store" .incoming/backend/store.py && grep -q AirflowTracker .incoming/backend/airflow.py && grep -q "class Ventilation" .incoming/backend/ventilation.py
 cp .incoming/backend/*.py backend/
 rm -rf dist.old && { [ ! -d dist ] || mv dist dist.old; } && mv .incoming/dist dist
 rm -rf .incoming dist.old /tmp/haven_update.tgz

@@ -18,6 +18,9 @@ really in view (its "truth"), so a replay can score the detector:
                      at its top, like holding a lighter up to the camera
   close_hand_wave    the same close hand moving around, no gas
   still              nothing happens for 60 s
+  draft_right        warm air from a vent drifting right across the view at 20 px/s (no gas;
+                     for the airflow direction, airflow.py)
+  warm_rising        warm air rising up the view at 15 px/s (no gas; airflow direction)
   loop               plume every 28 s for 8 s, forever (what fake_devices always did)
 
 No side effects on import. Used by fake_devices.py, bos_replay.py and test_bos.py.
@@ -127,6 +130,31 @@ class Scene:
         if self.gas_on(t):
             return self._warp(self.base, *self._column(t))
         return self.base.copy()
+
+    def _advected(self, t, vx, vy, amp=0.45, region=None):
+        # a field of small refractive eddies carried along at (vx, vy) px/s, slowly changing
+        if not hasattr(self, "_eddies"):
+            r = np.random.default_rng(42)
+            big = (H * 3, W * 3)
+            self._eddies = [cv2.GaussianBlur(r.standard_normal(big).astype(np.float32), (0, 0), 3.0) for _ in range(2)]
+            self._eddies = [e / (e.std() + 1e-6) for e in self._eddies]
+        ox, oy = W - vx * t, H - vy * t
+        mx = cv2.remap(self._eddies[0], XX + ox, YY + oy, cv2.INTER_LINEAR)
+        my = cv2.remap(self._eddies[1], XX + ox, YY + oy, cv2.INTER_LINEAR)
+        m = np.ones((H, W), np.float32) if region is None else region
+        return (amp * mx * m).astype(np.float32), (amp * 0.7 * my * m).astype(np.float32)
+
+    def _draft_right(self, t):
+        if t < 8:
+            return self.base.copy()
+        band = (np.exp(-((YY - 120) / 55) ** 2) * (XX > 70)).astype(np.float32)
+        return self._warp(self.base, *self._advected(t, 20.0, 0.0, region=band))
+
+    def _warm_rising(self, t):
+        if t < 8:
+            return self.base.copy()
+        col = (np.exp(-((XX - 160) / 40) ** 2)).astype(np.float32)
+        return self._warp(self.base, *self._advected(t, 0.0, -15.0, region=col))
 
     def _jet_field(self, t, x0, y0, length=110, width=5.0, amp=1.2):
         # narrow turbulent jet rising from (x0, y0); fresh turbulence every frame
@@ -253,6 +281,8 @@ SCENES = {
     "walker_plus_plume": dict(duration=30, gas=[(10, 22)], expect=dict(alarm_within=3, hold=True, clear_within=3)),
     "close_hand_jet":    dict(duration=30, gas=[(10, 20)], expect=dict(alarm_within=4, clear_within=3)),
     "close_hand_wave":   dict(duration=30, gas=[], expect=dict(no_alarm=True)),
+    "draft_right":       dict(duration=30, gas=[], expect={}, air="moving right"),
+    "warm_rising":       dict(duration=30, gas=[], expect={}, air="rising"),
     "loop":              dict(duration=10 ** 9, gas=[], expect={}),
 }
 
