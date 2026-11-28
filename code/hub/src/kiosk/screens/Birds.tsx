@@ -1,3 +1,4 @@
+import { simPower } from '../../sim'
 import { api, usePoll, type Bird } from '../api'
 import type { Route, ScreenProps } from '../routes'
 import { Button, Dot, PageTitle, relDayTime, RoomIcon } from '../ui'
@@ -89,8 +90,8 @@ function BirdRow({ bird: b, onClick }: { bird: Bird; onClick: () => void }) {
           {signalWord(b.bars)}
         </span>
       </span>
-      {/* The Birds are mains powered: the hub reports no battery */}
-      <span className="w-[90px] text-[14px] leading-[18px] whitespace-nowrap text-ink">{b.battery == null ? 'Plugged in' : `${Math.round(b.battery)}%`}</span>
+      {/* battery: simulated until the birds report one (src/sim.ts) */}
+      <span className="w-[90px] text-[14px] leading-[18px] whitespace-nowrap text-ink">{Math.round(b.battery ?? simPower(b.room).pct)}%</span>
       <span className="w-[150px] text-[14px] leading-[18px] whitespace-nowrap" style={{ color: C.secondary }}>
         {b.last_selftest ? relDayTime(b.last_selftest) : 'Not run yet'}
       </span>

@@ -199,7 +199,7 @@ export default function KioskApp() {
             onLive={() => {
               dismiss(takeover.id)
               const gas = alertGas(takeover)
-              go({ name: 'sensor', room: takeover.id, metric: gas === 'gas' ? 'ch4_ratio' : gas })
+              go({ name: 'sensor', room: takeover.id, metric: gas === 'gas' ? 'ch4_lel' : gas })
             }}
           />
         )}

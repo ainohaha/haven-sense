@@ -19,7 +19,7 @@ export const C = {
 export const SHEET = 'bg-bg! rounded-[22px]!'
 
 export const SENSOR_COLOR: Record<string, string> = {
-  ch4_ratio: 'var(--color-gas)', co: 'var(--color-co)', co2: 'var(--color-co2)', voc: 'var(--color-voc)', nox: 'var(--color-nox)', pm25: 'var(--color-pm)',
+  ch4_lel: 'var(--color-gas)', co: 'var(--color-co)', co2: 'var(--color-co2)', voc: 'var(--color-voc)', nox: 'var(--color-nox)', pm25: 'var(--color-pm)',
 }
 
 export const ROOM_ICONS = ['home', 'bed', 'bear', 'kitchen', 'utility', 'bath', 'desk', 'car', 'door', 'stairs', 'plant', 'sofa']

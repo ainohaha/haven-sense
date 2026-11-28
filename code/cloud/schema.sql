@@ -59,6 +59,7 @@ create table if not exists public.readings (
   metrics jsonb not null                  -- co, ch4_ratio, co2, voc, nox, pm25, temp, rh, co_exposure, ...
 );
 create index if not exists readings_home_device_ts on public.readings (home_id, device_id, ts desc);
+create index if not exists readings_home_room_ts on public.readings (home_id, room_id, ts);
 
 -- latest dashboard state per room (the hub's /api/state room JSON), replaced every 2 s
 create table if not exists public.room_state (
@@ -94,7 +95,7 @@ create table if not exists public.commands (
   home_id uuid not null references public.homes on delete cascade,
   created_at timestamptz not null default now(),
   created_by uuid default auth.uid() references auth.users,
-  kind text not null check (kind in ('hush', 'unhush', 'privacy', 'reref')),
+  kind text not null check (kind in ('hush', 'unhush', 'privacy', 'reref', 'selftest', 'rename', 'emergency')),
   target text not null,                  -- room id (hush/unhush) or device id (privacy/reref)
   args jsonb not null default '{}',      -- privacy: {"on": true|false}
   status text not null default 'pending' check (status in ('pending', 'done', 'failed')),
@@ -165,3 +166,25 @@ end $$;
 -- Optional: keep 90 days of readings (needs the pg_cron extension: Database > Extensions)
 -- select cron.schedule('haven-trim-readings', '17 3 * * *',
 --   $$ delete from public.readings where ts < now() - interval '90 days' $$);
+
+-- ---------------------------------------------------------------- added 2026-11-23 (phone app redesign)
+-- Safe to run again on an existing project.
+-- Phone commands for birds and emergencies
+alter table public.commands drop constraint if exists commands_kind_check;
+alter table public.commands add constraint commands_kind_check
+  check (kind in ('hush', 'unhush', 'privacy', 'reref', 'selftest', 'rename', 'emergency'));
+create index if not exists readings_home_room_ts on public.readings (home_id, room_id, ts);
+
+-- One metric in one room, bucketed for the phone's charts (the row-level security on readings applies)
+create or replace function public.haven_history(h uuid, room text, metric text, since timestamptz,
+                                                until timestamptz, buckets int default 180)
+returns table (bucket int, avg_v double precision, max_v double precision, n int)
+language sql stable security invoker set search_path = public as $$
+  select (width_bucket(extract(epoch from r.ts), extract(epoch from since), extract(epoch from until) + 0.001, buckets) - 1)::int,
+         avg((r.metrics ->> metric)::float8), max((r.metrics ->> metric)::float8), count(*)::int
+  from public.readings r
+  where r.home_id = h and r.room_id = room and r.ts >= since and r.ts <= until
+    and jsonb_typeof(r.metrics -> metric) = 'number'
+  group by 1 order by 1
+$$;
+grant execute on function public.haven_history(uuid, text, text, timestamptz, timestamptz, int) to authenticated;

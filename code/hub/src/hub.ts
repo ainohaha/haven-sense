@@ -54,6 +54,8 @@ export type HubRoom = {
   hushBy: string | null
   confirmedBy: string | null // what made it GET OUT: a metric key, or "co_exposure"
   coExposure: number // 1.0 = sustained-CO GET OUT
+  airflow: CameraAirflow | null // camera: air moving in view right now
+  ventilation: Ventilation | null // fresh-air rate and where the air comes from
 }
 
 // Hub-side BOS on a gas node's camera
@@ -67,6 +69,30 @@ export type CameraInfo = {
   cluster: number
   moving?: boolean // a person or object passing in view: plumes are ignored meanwhile
   privacy?: boolean // privacy mode: no picture is shown anywhere, detection keeps running
+  airflow?: CameraAirflow
+}
+
+// Which way warm/cool air (or gas) moves in the camera's view, measured from the refraction
+// pattern (backend/airflow.py). Directions are in the picture; active is false without clear motion.
+export type CameraAirflow = {
+  active: boolean
+  words?: string // "moving right", "rising to the left" ...
+  dir_deg?: number // 0 = right, 90 = up
+  dx?: number
+  dy?: number
+  speed_px_s?: number
+  coherence?: number
+  cover?: number
+  cells?: [number, number, number, number][] // x, y (0-1), unit direction
+}
+
+// From the stored readings (backend/ventilation.py): fresh-air rate from how fast CO2 falls,
+// and rooms whose changes show up here a few minutes later. Null until there is enough history.
+export type Ventilation = {
+  ach: { ach: number; r2: number; start: number; end: number; peak: number; outdoor: number } | null
+  air_from: { room: string; lag_min: number; r: number; metric: string }[]
+  outdoor_co2: number | null
+  at: number | null
 }
 
 export type HubDevice = {
@@ -83,6 +109,8 @@ export type HubDevice = {
   mode: string | null // gas node: "hub" or "fallback" (detecting plumes itself)
   camera: CameraInfo | null
   metrics: Record<string, number | string | null>
+  rssi: number | null // Wi-Fi signal (dBm) the device reports
+  fw: string | null // firmware version
 }
 
 // Recorded by this screen (the hub keeps no history): a room reaching Attention or Danger
@@ -119,12 +147,16 @@ export type HubLink = {
 
 // The six cards on the room screen, in the design's order
 export const CARDS: { key: string; name: string; detail: string; unit: string; color: string; decimals: number }[] = [
-  { key: 'ch4_ratio', name: 'Natural gas', detail: 'Methane · vs clean-air baseline', unit: '× baseline', color: '#fdd107', decimals: 2 },
+  { key: 'ch4_lel', name: 'Natural gas', detail: 'Methane · % of the lower explosive limit', unit: '% LEL', color: '#fdd107', decimals: 0 },
   { key: 'co', name: 'Carbon monoxide', detail: 'CO', unit: 'ppm', color: '#fd6c04', decimals: 0 },
   { key: 'co2', name: 'Stuffiness', detail: 'CO₂', unit: 'ppm', color: '#0166f4', decimals: 0 },
   { key: 'voc', name: 'Chemical fumes', detail: 'VOC index · 100 = your home’s usual', unit: '', color: '#6c3123', decimals: 0 },
   { key: 'nox', name: 'Combustion fumes', detail: 'NOₓ index · 1 = clean air', unit: '', color: '#720db6', decimals: 0 },
   { key: 'pm25', name: 'Fine particles', detail: 'PM2.5', unit: 'µg/m³', color: '#242225', decimals: 1 },
+  // Not tiles of their own (the screens draw the six above): PM10 shows on the Fine particles
+  // tile when it is the worse of the two, humidity next to the temperature
+  { key: 'pm10', name: 'Coarse particles', detail: 'PM10', unit: 'µg/m³', color: '#242225', decimals: 0 },
+  { key: 'rh', name: 'Humidity', detail: 'Relative humidity', unit: '%', color: '#0166f4', decimals: 0 },
 ]
 
 // How a camera plume is named in History
@@ -134,10 +166,10 @@ const LEVELS = ['clear', 'fair', 'attention', 'danger']
 const pretty = (s: string) => s.replace(/'/g, '’')
 
 type RawMetric = { key: string; label: string; sub: string; unit: string; value: number | null; level: string; status_text: string; fill: number }
-type RawRoom = { id: string; name: string; level: string; label: string; fill: number; worst_metric: string | null; stream_url: string | null; plume?: boolean; camera?: (CameraInfo & { device?: string }) | null; metrics: RawMetric[]; hush_s?: number; privacy?: boolean; icon?: string; code?: string | null; last_seen?: number | null; alert_since?: number | null; hush_at?: number | null; hush_by?: string | null; confirmed_by?: string | null; co_exposure?: number }
+type RawRoom = { id: string; name: string; level: string; label: string; fill: number; worst_metric: string | null; stream_url: string | null; plume?: boolean; camera?: (CameraInfo & { device?: string }) | null; metrics: RawMetric[]; hush_s?: number; privacy?: boolean; icon?: string; code?: string | null; last_seen?: number | null; alert_since?: number | null; hush_at?: number | null; hush_by?: string | null; confirmed_by?: string | null; co_exposure?: number; ventilation?: Ventilation | null }
 export type Overall = { level: Safety; label: string; headline: string; total_birds?: number; active_birds?: number; quiet_s?: number }
 type RawState = { overall: Overall; rooms: RawRoom[] }
-type RawDevice = { room: string; kind: string; ip: string | null; stream: string | null; streaming: number | null; local_level: number | null; sensor_ok?: boolean; mode?: string; camera?: CameraInfo | null; metrics: Record<string, number | string | null>; age_s: number }
+type RawDevice = { room: string; kind: string; ip: string | null; stream: string | null; streaming: number | null; local_level: number | null; sensor_ok?: boolean; mode?: string; camera?: CameraInfo | null; metrics: Record<string, number | string | null>; age_s: number; rssi?: number | null; fw?: string | null }
 
 const STALE_S = 15 // same as the hub
 
@@ -161,6 +193,7 @@ function toDevice(id: string, d: RawDevice, extraAge = 0): HubDevice {
     id, kind: d.kind, room: d.room, ip: d.ip, online: age < STALE_S, age,
     localLevel: d.local_level, sensorOk: d.sensor_ok ?? null, streamUrl: d.stream,
     streaming: d.streaming ?? 0, mode: d.mode ?? null, camera: d.camera ?? null, metrics: d.metrics ?? {},
+    rssi: d.rssi ?? null, fw: d.fw ?? null,
   }
 }
 
@@ -194,6 +227,8 @@ function toRoom(r: RawRoom, devices: HubDevice[]): HubRoom {
     hushBy: r.hush_by ?? null,
     confirmedBy: r.confirmed_by ?? null,
     coExposure: r.co_exposure ?? 0,
+    airflow: r.camera?.airflow ?? null,
+    ventilation: r.ventilation ?? null,
   }
 }
 

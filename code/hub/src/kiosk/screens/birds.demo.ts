@@ -17,7 +17,7 @@ export const DEMO_CLIP = q.has('clip')
 export type BirdsSource = Pick<typeof api, 'birds' | 'discover' | 'addBird' | 'renameRoom' | 'removeBird' | 'selftest' | 'calibrate'>
 
 const SENSORS: [string, string, string][] = [
-  ['ch4_ratio', 'Methane', 'CH₄'],
+  ['ch4_lel', 'Methane', 'CH₄'],
   ['co', 'Carbon monoxide', 'CO'],
   ['co2', 'Stuffiness', 'CO₂'],
   ['voc', 'Chemical fumes', 'VOC'],
@@ -52,7 +52,7 @@ function lastOutage(): [number, number] {
 
 function sensors(due: string[] = []): BirdSensor[] {
   return SENSORS.map(([key, label, chem]) => ({
-    key, label, chem, device: key === 'ch4_ratio' || key === 'co' ? 'node-demo' : 'aqi-demo',
+    key, label, chem, device: key === 'ch4_lel' || key === 'co' ? 'node-demo' : 'aqi-demo',
     calibrated: due.includes(key) ? MAY2 : OCT12, due: due.includes(key),
   }))
 }
@@ -65,7 +65,8 @@ function bird(room: string, name: string, icon: string, code: string, rssi: numb
       { id: `node-${code.toLowerCase()}`, kind: 'gas', online: true, ip: '192.168.1.40', rssi, fw: '1.8.2', last_seen: Date.now() / 1000 },
       { id: `aqi-${code.toLowerCase()}`, kind: 'aqi', online: true, ip: '192.168.1.41', rssi, fw: '1.8.2', last_seen: Date.now() / 1000 },
     ],
-    rssi, bars, battery: null, firmware: '1.8.2', installed: INSTALLED, last_offline: null,
+    rssi, bars, battery: ({ main_bedroom: 96, kids_bedroom: 88, kitchen: 92, utility_room: 64 } as Record<string, number>)[room] ?? null,
+    firmware: '1.8.2', installed: INSTALLED, last_offline: null,
     last_selftest: yesterdayAt(10, 0), selftest: {}, sensors: sensors(), ...extra,
   }
 }

@@ -194,6 +194,27 @@ The touchscreen now runs the "Haven Hub - Screens" Figma design (1024 x 600): Ho
 
 To put it on the Pi: run `code/mac/sync_dashboard.command`, then `Update Haven Pi.command`. The updater now also copies `registry.py` and `store.py`, and asks for the Pi password once to let the hub set the screen brightness and restart the Pi.
 
+## 4d. New phone app (2026-11-24)
+
+The phone app now follows the Figma "Mobile - iPhone 16" page: Home (clear, attention, danger), Room, Sensor chart and full-screen chart, Find the leak, Get help, Help on the way, History, Birds, Bird and a Settings tab.
+
+- Cloud build (Supabase): sign in, live data from anywhere. At home, `http://10.42.0.1:5000/?phone` opens the same app straight from the hub, with no sign-in and with the camera picture.
+- Calls are real `tel:` links. 911 is always there; gas, electric, emergency contact, technician and the home address are entered once in Settings and stay on that phone.
+- Before using it with the cloud: re-run `code/cloud/schema.sql` (the end of the file adds the chart function and the new phone commands; safe to run again) and redeploy the `notify` function.
+- Simulated in the UI for how the product will work (src/sim.ts and the Help screens): bird battery and nest (the prototype birds are mains powered), and sharing live readings with responders (a toggle that logs the step). Responder arrival times are not shown.
+- Methane is shown in % LEL everywhere. The hub estimates it from the sensor's ratio to clean air (`ch4_lel_from_ratio` in haven_hub.py: 1.2x = 1 %, 1.5x = 10 %, 2.0x = 20 % LEL, the same alarm limits as before) until a calibrated sensor reports % LEL.
+
+## 4e. Airflow (2026-11-26)
+
+Measured only, nothing simulated:
+
+- **In the camera's view** (`backend/airflow.py`, fed by `bos.py`): BOS velocimetry follows how the refraction pattern of warm or cool air (vents, radiators, window drafts, cooking, people) or gas moves between frames. The hub's camera picture shows arrows, and the Room pages say "In view: Air moving right" or "rising to the left". Directions are in the picture, not in 3D. Air at the same temperature as the room is invisible to any camera. Warm air and gas look alike to BOS, so a warm draft can also show "Possible gas, sensors normal"; GET OUT still needs a sensor.
+- **Through the home** (`backend/ventilation.py`, every 5 min from the hub's stored readings):
+  - each room's fresh-air rate (air changes per hour) from how fast CO₂ falls after people leave (a lower bound if someone stayed);
+  - which rooms' air reaches it, from CO₂, particle and fume changes that show up there a few minutes later.
+  - Shown under "Air movement" on the Room pages and at `GET /api/airflow`. Needs several hours of history before anything appears.
+- Tests: `test_airflow.py` (directions on synthetic drafts, nothing for people, shadows, lights, a camera bump) and `test_ventilation.py`.
+
 ## 5. History (short)
 
 - **2026-11-02/03:** first node firmware (camera BOS plume alert, LEDs, speaker chirp) and the first Pi hub.

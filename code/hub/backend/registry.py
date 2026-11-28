@@ -42,7 +42,7 @@ DEFAULTS = {
 
 # Sensors in a bird, in the order the screens list them
 SENSORS = [
-    ("ch4_ratio", "Methane", "CH₄"),
+    ("ch4_lel", "Methane", "CH₄"),
     ("co", "Carbon monoxide", "CO"),
     ("co2", "Stuffiness", "CO₂"),
     ("voc", "Chemical fumes", "VOC"),

@@ -3,7 +3,8 @@ import type { HubRoom } from '../../hub'
 import type { ScreenProps } from '../routes'
 import { BackLink, Button, timeOf } from '../ui'
 import { DEMO_PHOTO, demoRoom } from './room.demo'
-import { C, fmt, meta, ORDER, tileStatus } from './sensorMeta'
+import { airLines } from '../airText'
+import { C, fmt, humidityNote, meta, ORDER, tileStatus } from './sensorMeta'
 
 // Room: Kid's bedroom live 112:3204 · Bird offline 112:2720.
 // Left: name, live status with temperature and humidity, the camera. Right: six sensor tiles.
@@ -159,6 +160,8 @@ export function Room(props: ScreenProps & { roomId: string }) {
     .filter(Boolean)
     .join(' | ')
   const keys = ORDER.filter((k) => room.metrics.some((x) => x.key === k))
+  const humid = humidityNote(room)
+  const air = airLines(room, link.rooms) // measured only
 
   return (
     <div className="flex h-full min-w-0 flex-1 flex-col pt-[21.5px] pr-[39.7px] pl-[31px]">
@@ -183,12 +186,23 @@ export function Room(props: ScreenProps & { roomId: string }) {
                 {climate && (
                   <p className="self-end text-[15px] leading-5 whitespace-nowrap" style={{ color: C.secondary }}>
                     {climate}
+                    {humid && <span style={{ color: humid.color }}> · {humid.text}</span>}
                   </p>
                 )}
               </div>
             )}
           </div>
           <Feed room={room} demo={demo} offline={offline} setPrivacy={link.setPrivacy} onReconnect={() => go({ name: 'bird', room: room.id })} />
+          {!offline && air.length > 0 && (
+            <div className="-mt-[4px] flex flex-col gap-[2px] text-[13px] leading-[17px]">
+              {air.slice(0, 3).map((l, i) => (
+                <p key={i} className="truncate whitespace-nowrap">
+                  <span className="font-semibold text-ink">{l.label}</span>
+                  <span style={{ color: C.secondary }}> {l.text}</span>
+                </p>
+              ))}
+            </div>
+          )}
         </div>
 
         {room.level === 'none' || !keys.length ? (

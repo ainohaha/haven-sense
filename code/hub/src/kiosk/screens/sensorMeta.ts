@@ -18,11 +18,11 @@ export type MetricMeta = {
   tile: string // status colour of a Clear tile (the design tints each tile by its sensor)
 }
 
-// The methane sensor (SEN0565) cannot measure % LEL: the hub reports its reading as a ratio
-// to the clean-air baseline, so that is what every methane number here shows.
+// Methane is shown in % LEL. The hub estimates it from the sensor's ratio to the clean-air
+// baseline (backend/haven_hub.py ch4_lel_from_ratio) until a calibrated sensor reports it.
 export const META: Record<string, MetricMeta> = {
-  ch4_ratio: {
-    name: 'Methane', chem: 'CH₄', unit: '× baseline', suffix: '×', decimals: 1, floor: 0.5, tile: '#896900',
+  ch4_lel: {
+    name: 'Methane', chem: 'CH₄', unit: '% LEL', suffix: '%', decimals: 0, floor: 0, tile: '#896900',
     advice: { elevated: 'Check the stove and gas taps, then open a window.', danger: 'Leave the house and call your gas utility from outside.' },
   },
   co: {
@@ -41,21 +41,31 @@ export const META: Record<string, MetricMeta> = {
     name: 'Combustion fumes', chem: 'NOₓ index', unit: 'index', suffix: '', decimals: 0, floor: 0, tile: '#720db6',
     advice: { elevated: 'Run the extractor fan and open a window.', danger: 'Turn off the stove or heater and air the room out.' },
   },
+  pm10: {
+    name: 'Coarse particles', chem: 'PM10', unit: 'µg/m³', suffix: ' µg/m³', decimals: 0, floor: 0, tile: '#242225',
+    advice: { elevated: 'Vacuum with a HEPA filter, and keep dusty work out of this room.', danger: 'Close windows if it is dusty or smoky outside, and run an air purifier.' },
+  },
+  rh: {
+    name: 'Humidity', chem: 'Relative humidity', unit: '%', suffix: '%', decimals: 0, floor: 0, tile: '#0166f4',
+    advice: { elevated: 'Run a dehumidifier or the extractor fan. Keep it below 60 %.', danger: 'Run a dehumidifier or the extractor fan. Keep it below 60 %.' },
+  },
   pm25: {
     name: 'Fine particles', chem: 'PM2.5', unit: 'µg/m³', suffix: ' µg/m³', decimals: 0, floor: 0, tile: '#242225',
     advice: { elevated: 'Run the extractor fan or an air purifier.', danger: 'Close windows if it is smoky outside, and run an air purifier.' },
   },
 }
 
-export const ORDER = ['ch4_ratio', 'co', 'co2', 'voc', 'nox', 'pm25']
+export const ORDER = ['ch4_lel', 'co', 'co2', 'voc', 'nox', 'pm25']
 
 export const FALLBACK_THRESHOLDS: Record<string, Thresholds> = {
-  ch4_ratio: { fair: 1.2, elevated: 1.5, danger: 2.0 },
+  ch4_lel: { fair: 1, elevated: 5, danger: 10 },
   co: { fair: 9, elevated: 35, danger: 70 },
-  co2: { fair: 800, elevated: 1000, danger: 2000 },
+  co2: { fair: 800, elevated: 1000, danger: 5000 },
   voc: { fair: 150, elevated: 250, danger: 400 },
   nox: { fair: 20, elevated: 150, danger: 300 },
-  pm25: { fair: 9, elevated: 35, danger: 55 },
+  pm25: { fair: 9, elevated: 35, danger: 55.5 },
+  pm10: { fair: 55, elevated: 155, danger: 255 },
+  rh: { fair: 50, elevated: 60, danger: 101 }, // no Danger level for humidity
 }
 
 export const meta = (key: string): MetricMeta => META[key] ?? { ...META.co, name: key, chem: key, unit: '', suffix: '' }
@@ -145,7 +155,7 @@ export function trendOf(points: [number, number | null][], key: string, t: Thres
     den += (x - mx) ** 2
   }
   const perHour = den ? (num / den) * 3600 : 0
-  const floor = key === 'ch4_ratio' ? 1 : meta(key).floor
+  const floor = key === 'ch4_lel' ? 1 : meta(key).floor
   const r = perHour / Math.max(1e-6, t.elevated - floor)
   const a = Math.abs(r)
   if (a < 0.03) return { text: 'Steady', icon: 'arrow-right' }
@@ -175,9 +185,29 @@ export function yAxis(key: string, t: Thresholds, values: number[]) {
   return { lo, hi, step, ticks }
 }
 
-export function tileStatus(room: HubRoom, key: string): { text: string; color: string; band: Band | null } {
+/** The Fine particles tile also speaks for PM10 when PM10 is the worse of the two */
+export function particleKey(room: HubRoom, key: string): string {
+  if (key !== 'pm25') return key
+  const rank = (k: string) => {
+    const b = bandOfLevel(room.metrics.find((x) => x.key === k)?.level ?? 'unknown')
+    return b ? ['clear', 'fair', 'elevated', 'danger'].indexOf(b) : -1
+  }
+  return rank('pm10') > rank('pm25') ? 'pm10' : 'pm25'
+}
+
+/** Humidity next to the temperature: "Humid" / "Dry" in its level colour, null when ideal */
+export function humidityNote(room: HubRoom): { text: string; color: string } | null {
+  const m = room.metrics.find((x) => x.key === 'rh')
+  const b = m ? bandOfLevel(m.level) : null
+  if (!m || m.value == null || !b || b === 'clear') return null
+  const text = b === 'elevated' || b === 'danger' ? 'Too humid' : m.value < 30 ? 'Dry' : 'A bit humid'
+  return { text, color: BAND_TEXT[b] }
+}
+
+export function tileStatus(room: HubRoom, tileKey: string): { text: string; color: string; band: Band | null } {
+  const key = particleKey(room, tileKey)
   const m = room.metrics.find((x) => x.key === key)
   const band = room.level === 'unknown' || !m ? null : bandOfLevel(m.level)
   if (!band) return { text: room.level === 'unknown' ? 'Offline' : m?.status || 'No reading', color: meta(key).tile, band: null }
-  return { text: BAND_LABEL[band], color: band === 'clear' ? meta(key).tile : BAND_TEXT[band], band }
+  return { text: BAND_LABEL[band] + (key !== tileKey ? ' · PM10' : ''), color: band === 'clear' ? meta(key).tile : BAND_TEXT[band], band }
 }

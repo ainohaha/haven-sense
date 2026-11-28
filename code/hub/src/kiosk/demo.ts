@@ -12,7 +12,7 @@ export const DEMO_ROOM = params.get('room')
 export const DEMO_METRIC = params.get('metric')
 
 type V = Partial<Record<string, number>>
-const CLEAN: V = { ch4_ratio: 0.98, co: 0, co2: 618, voc: 20, nox: 2, pm25: 6 }
+const CLEAN: V = { ch4_lel: 0, co: 0, co2: 618, voc: 20, nox: 2, pm25: 6 }
 
 function metric(key: string, v: number | undefined, level: Level): Metric {
   const c = CARDS.find((x) => x.key === key)!
@@ -32,7 +32,7 @@ function room(id: string, name: string, icon: string, code: string, level: Level
     metrics: CARDS.map((c) => metric(c.key, level === 'unknown' ? undefined : vals[c.key], level === 'unknown' ? 'unknown' : c.key === worst ? level : 'clear')),
     devices: [], temp: level === 'unknown' ? null : 26.4, humidity: level === 'unknown' ? null : 40, hushS: 0, privacy: false,
     cameraDevice: null, cameraNote: null, lastSeen: level === 'unknown' ? now - 3600 : now, alertSince: level === 'danger' || level === 'attention' ? now - 240 : null,
-    hushAt: null, hushBy: null, confirmedBy: worst === 'plume' ? 'ch4_ratio' : null, coExposure: 0, ...extra,
+    hushAt: null, hushBy: null, confirmedBy: worst === 'plume' ? 'ch4_lel' : null, coExposure: 0, airflow: null, ventilation: null, ...extra,
   }
 }
 
@@ -54,11 +54,11 @@ function scenario(name: string): { rooms: HubRoom[]; overall: Overall } {
       level = 'attention'
       break
     case 'danger':
-      set(1, room('kids_bedroom', 'Kid’s bedroom', 'bear', 'KB-01', 'danger', 'plume', { ch4_ratio: 2.4 }))
+      set(1, room('kids_bedroom', 'Kid’s bedroom', 'bear', 'KB-01', 'danger', 'plume', { ch4_lel: 24 }))
       level = 'danger'
       break
     case 'two':
-      set(1, room('kids_bedroom', 'Kid’s bedroom', 'bear', 'KB-01', 'danger', 'plume', { ch4_ratio: 2.4 }))
+      set(1, room('kids_bedroom', 'Kid’s bedroom', 'bear', 'KB-01', 'danger', 'plume', { ch4_lel: 24 }))
       set(2, room('kitchen', 'Kitchen', 'kitchen', 'KT-01', 'attention', 'co', { co: 42 }))
       level = 'danger'
       break
@@ -69,7 +69,7 @@ function scenario(name: string): { rooms: HubRoom[]; overall: Overall } {
       quiet = 8 * 3600
       break
     case 'gas':
-      set(2, room('kitchen', 'Kitchen', 'kitchen', 'KT-01', 'danger', 'plume', { ch4_ratio: 2.4 }))
+      set(2, room('kitchen', 'Kitchen', 'kitchen', 'KT-01', 'danger', 'plume', { ch4_lel: 24 }))
       level = 'danger'
       break
     case 'co':
@@ -77,7 +77,7 @@ function scenario(name: string): { rooms: HubRoom[]; overall: Overall } {
       level = 'danger'
       break
     case 'silenced':
-      set(2, room('kitchen', 'Kitchen', 'kitchen', 'KT-01', 'danger', 'plume', { ch4_ratio: 3.1 }, { hushS: 240, hushAt: Date.now() / 1000 - 60, hushBy: 'hub screen' }))
+      set(2, room('kitchen', 'Kitchen', 'kitchen', 'KT-01', 'danger', 'plume', { ch4_lel: 31 }, { hushS: 240, hushAt: Date.now() / 1000 - 60, hushBy: 'hub screen' }))
       level = 'danger'
       break
   }
@@ -100,4 +100,4 @@ export function demoLink(name: string): HubLink {
 }
 
 /** For ?demo=normal: the kitchen just cleared after a methane alert */
-export const DEMO_NORMAL = { room: 'kitchen', gas: 'ch4_ratio' as const }
+export const DEMO_NORMAL = { room: 'kitchen', gas: 'ch4_lel' as const }

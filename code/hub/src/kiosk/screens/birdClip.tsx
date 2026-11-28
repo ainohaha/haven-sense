@@ -3,7 +3,7 @@ import { getJson, hubCall } from '../../hub'
 import { Button, Dialog } from '../ui'
 import { C, SHEET } from './birdParts'
 
-// Test clips for tuning the gas camera (ported from ClipRecorder in src/phone/PhoneApp.tsx, same
+// Test clips for tuning the gas camera (ported from the old phone app's ClipRecorder, same
 // hub calls): record the real scene with a lighter, a spray, someone walking past or nothing at
 // all, and mark when the gas really starts and stops. Clips stay on the hub; download them from
 // the Haven app on a phone on the home network.

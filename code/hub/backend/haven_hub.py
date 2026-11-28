@@ -51,6 +51,7 @@ from flask import Flask, Response, jsonify, request, send_from_directory
 from bos import BOSDetector
 import registry
 import store
+import ventilation
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
 log = logging.getLogger("haven")
@@ -72,6 +73,8 @@ EVENT_LISTENERS = []
 LAST_ROOM = {}          # room_id -> (level, plume) last seen, to spot changes
 STORE = store.Store()   # local history (charts, History log); works with no internet
 EVENT_LISTENERS.append(STORE.add_event)
+# fresh-air rate per room and room-to-room air movement, from the stored readings (ventilation.py)
+VENT = ventilation.Ventilation(STORE, lambda: list(room_names()))
 CLOUD = None            # the cloud link, when ~/.haven/cloud.env exists
 
 
@@ -107,32 +110,64 @@ ALARM_FROM_LEVEL = {"clear": 0, "fair": 0, "attention": 1, "danger": 2}
 # Sources and status of each line are in the chat notes; PLACEHOLDER lines
 # are not from a standard and need your calibration or a cited source.
 # ---------------------------------------------------------------------------
+# The gas node reports methane as a ratio to the sensor's clean-air baseline (ch4_ratio). The
+# screens show % LEL, as the product will with a calibrated sensor. Until then this maps the ratio
+# onto % LEL through the points below (the alarm thresholds), linear in between and beyond.
+CH4_LEL_POINTS = [(1.0, 0.0), (1.2, 1.0), (1.5, 5.0), (2.0, 10.0), (3.0, 20.0)]
+
+
+def ch4_lel_from_ratio(ratio):
+    pts = CH4_LEL_POINTS
+    if ratio <= pts[0][0]:
+        return 0.0
+    for (r0, l0), (r1, l1) in zip(pts, pts[1:]):
+        if ratio <= r1:
+            return round(l0 + (ratio - r0) * (l1 - l0) / (r1 - r0), 1)
+    (r0, l0), (r1, l1) = pts[-2], pts[-1]
+    return round(min(100.0, l1 + (ratio - r1) * (l1 - l0) / (r1 - r0)), 1)
+
+
 METRICS = {
-    "ch4_ratio": dict(label="Natural gas", short="gas", sub="Methane, relative to clean-air baseline",
-                      unit="x baseline", fair=1.2, attention=1.5, danger=2.0,       # PLACEHOLDER
-                      scale=(1.0, 3.0), alarms=True),
+    # Thresholds from the Harvard air-quality researcher's list (2026-11-26), with sources in
+    # docs/air_quality_thresholds.md. "attention" is the screens' Elevated level.
+    #
+    # Methane, % of the lower explosive limit (LEL = 5 % by volume). Elevated at 5 % LEL
+    # (2,500 ppm), Danger at 10 % LEL (5,000 ppm, the OSHA reference). ESTIMATED from the
+    # SEN0565's ratio to its clean-air baseline (ch4_lel_from_ratio) until a calibrated sensor
+    # reports % LEL; the estimate keeps the old ratio alarm points 1.2 / 1.5 / 2.0.
+    "ch4_lel": dict(label="Natural gas", short="gas", sub="Methane, % of the lower explosive limit",
+                    unit="% LEL", fair=1, attention=5, danger=10,
+                    scale=(0, 20), alarms=True),
     # The design system's one four-level scale (Clear / Fair / Elevated / Danger; "attention"
     # here = Elevated). Sources as listed there.
     "co": dict(label="Carbon monoxide", short="CO", sub="CO", unit="ppm",
-               fair=9, attention=35, danger=70,                     # EPA 8-hr 9 / 1-hr 35, UL 2034 alarm 70
+               fair=9, attention=35, danger=70,  # EPA NAAQS 8-h 9 / 1-h 35; UL 2034 earliest alarm 70
                scale=(0, 150), alarms=True),
     "co2": dict(label="Stuffiness", short="CO2", sub="CO2", unit="ppm",
-                fair=800, attention=1000, danger=2000,              # ASHRAE 62.1 guidance
-                scale=(400, 2000), alarms=True),
+                fair=800, attention=1000, danger=5000,  # 1,000 ventilation reference; 5,000 8-h occupational limit
+                scale=(400, 5000), alarms=True),
     "voc": dict(label="Chemical fumes", short="chemical fume", sub="VOC index, 100 = your home's usual",
-                unit="", fair=150, attention=250, danger=400,       # Sensirion VOC Index
+                unit="", fair=150, attention=250, danger=400,  # Sensirion index: 100 = usual; bands chosen by us
                 scale=(0, 500), alarms=True),
     "nox": dict(label="Combustion fumes", short="combustion fume", sub="NOx index", unit="",
-                fair=20, attention=150, danger=300,                 # Sensirion NOx Index
+                fair=20, attention=150, danger=300,  # Sensirion index: 1 = usual; bands chosen by us
                 scale=(0, 350), alarms=True),
     "pm25": dict(label="Fine particles", short="particle", sub="PM2.5", unit="ug/m3",
-                 fair=9, attention=35, danger=55,                   # US EPA AQI (2024)
+                 fair=9, attention=35, danger=55.5,  # EPA annual 9, 24-h 35; AQI Unhealthy from 55.5
                  scale=(0, 75), alarms=True),
+    "pm10": dict(label="Coarse particles", short="dust", sub="PM10", unit="ug/m3",
+                 fair=55, attention=155, danger=255,  # AQI Good ends 54; Sensitive groups 155; Unhealthy 255
+                 scale=(0, 300), alarms=True),
+    # Humidity has no Danger level and never sounds an alarm. Above 60 % is Elevated (EPA:
+    # keep below 60 %), 50-60 % and below 30 % are Fair (EPA: ideally 30-50 %).
+    "rh": dict(label="Humidity", short="humidity", sub="Relative humidity", unit="%",
+               fair=50, attention=60, danger=None, low_fair=30,
+               scale=(0, 100), alarms=False),
 }
 
 # Values the SEN6x uses to mean "not available yet"
-INVALID_AT_OR_ABOVE = {"pm25": 6553.0, "voc": 3276.0, "nox": 3276.0, "co2": 65535}
-PM_SMOOTHING = 0.2      # exponential smoothing on PM2.5 (the AQI itself is a 24 h average)
+INVALID_AT_OR_ABOVE = {"pm25": 6553.0, "pm10": 6553.0, "voc": 3276.0, "nox": 3276.0, "co2": 65535, "rh": 327.0}
+PM_SMOOTHING = 0.2      # exponential smoothing on PM2.5 and PM10 (the AQI itself is a 24 h average)
 
 # ---------------------------------------------------------------------------
 # Gas plume detection (BOS) on each gas node's camera
@@ -140,7 +175,7 @@ PM_SMOOTHING = 0.2      # exponential smoothing on PM2.5 (the AQI itself is a 24
 # GET OUT (danger, node alarm 2) needs BOTH: gas seen on the camera (BOS) AND one of the
 # confirming sensors at CONFIRM_AT or worse. Either alone = attention (one chirp, yellow).
 # No reading (warming up / offline) from the confirming sensors does not confirm.
-CONFIRM_METRICS = ("co", "ch4_ratio")
+CONFIRM_METRICS = ("co", "ch4_lel")
 CONFIRM_AT = "attention"
 
 # Exception: sustained CO reaches GET OUT on its own, scaled by concentration and time.
@@ -324,7 +359,9 @@ class Camera:
                     cluster=self.status["cluster"], max_ratio=round(self.status["max_ratio"], 2),
                     disturbed=self.status["disturbed"], moving=bool(self.status.get("moving")),
                     privacy=self.privacy, occluded=int(self.status.get("occluded", 0)),
-                    recording=bool(self.recording))
+                    recording=bool(self.recording),
+                    # which way warm/cool air (or gas) moves in view; measured only (airflow.py)
+                    airflow=self.status.get("airflow") or {"active": False})
 
 
 def read_mjpeg(url):
@@ -420,6 +457,12 @@ def classify(key, value):
         t = m[name]
         if t is not None and value >= t:
             level = name
+    # two-sided metrics (humidity): too low is also worse than clear
+    for name in ("low_fair", "low_attention"):
+        t = m.get(name)
+        lvl = name[4:]
+        if t is not None and value < t and SEVERITY.index(lvl) > SEVERITY.index(level):
+            level = lvl
     return level
 
 
@@ -553,6 +596,7 @@ def room_state(room_id, now):
     state["fill"] = fill
     state["worst_metric"] = worst_metric
     state["co_exposure"] = round(co_exposure, 3)   # 1.0 = sustained-CO GET OUT
+    state["ventilation"] = VENT.room(room_id)       # None until there is enough history
     hush = HUSH.get(room_id)
     if hush:
         if now >= hush["until"] or state["alarm"] == 0 or state["alarm"] > hush["level"]:
@@ -615,13 +659,18 @@ def ingest():
         dev.pop("unassigned", None)
         dev.pop("removed", None)
         metrics = clean_metrics(d.get("metrics") or {})
-        pm = metrics.get("pm25")
-        if isinstance(pm, (int, float)):
-            prev = dev["ema"].get("pm25")
-            metrics["pm25"] = pm if prev is None else prev + PM_SMOOTHING * (pm - prev)
-            dev["ema"]["pm25"] = metrics["pm25"]
+        for pk in ("pm25", "pm10"):
+            pm = metrics.get(pk)
+            if isinstance(pm, (int, float)):
+                prev = dev["ema"].get(pk)
+                metrics[pk] = pm if prev is None else prev + PM_SMOOTHING * (pm - prev)
+                dev["ema"][pk] = metrics[pk]
         if "co" in metrics:
             update_co_dose(dev, metrics["co"], now)
+        if "ch4_ratio" in metrics:
+            r = metrics["ch4_ratio"]
+            # numbers become % LEL; "warming" and null (sensor not fitted) pass through
+            metrics["ch4_lel"] = ch4_lel_from_ratio(r) if isinstance(r, (int, float)) else r
         dev.update(room=room, kind=d.get("kind"), ip=d.get("ip") or request.remote_addr,
                    stream=d.get("stream"), streaming=d.get("streaming"),
                    local_level=d.get("local_level"), sensor_ok=d.get("sensor_ok"),
@@ -759,6 +808,15 @@ def apply_command(kind, target, args, by="phone"):
             return False, {"error": "no camera for that device"}
         cam.reref = True
         return True, {}
+    # The phone app's bird and emergency actions run through the same endpoints as the hub screen
+    routes = {"selftest": ("POST", f"/api/birds/{target}/selftest", {}),
+              "rename": ("PATCH", f"/api/rooms/{target}", {"name": args.get("name"), "icon": args.get("icon")}),
+              "emergency": ("POST", "/api/emergency", {"room": target or None, "by": by})}
+    if kind in routes:
+        method, path, body = routes[kind]
+        r = app.test_client().open(path, method=method, json=body)
+        out = r.get_json(silent=True) or {}
+        return r.status_code < 400, out
     return False, {"error": f"unknown command {kind}"}
 
 
@@ -1163,6 +1221,18 @@ def emergency():
     return jsonify(ok=True, contact=SETTINGS.get("alerts", {}).get("emergency_contact") or None)
 
 
+@app.get("/api/airflow")
+def airflow_api():
+    """How air moves: each room's fresh-air rate and where its air comes from (from CO2, particles
+    and fumes in the stored readings), plus what each camera sees moving right now."""
+    now = time.time()
+    if VENT.result["at"] is None:
+        VENT.result = ventilation.analyse(STORE, list(room_names()), now)
+    with LOCK:
+        cams = {dev: cam.summary().get("airflow") for dev, cam in CAMERAS.items()}
+    return jsonify({**VENT.result, "cameras": cams})
+
+
 @app.post("/api/system/restart")
 def system_restart():
     """Restart the Pi (needs passwordless sudo for reboot, as set up by pi/setup.sh)."""
@@ -1226,5 +1296,6 @@ def dashboard():
 if __name__ == "__main__":
     import cloud   # Supabase uploader: off unless ~/.haven/cloud.env exists (see code/cloud/README.md)
     CLOUD = cloud.start(snapshot, apply_command, EVENT_LISTENERS)
+    VENT.start()
     # HAVEN_PORT lets you test on a Mac, where port 5000 belongs to AirPlay Receiver
     app.run(host="0.0.0.0", port=int(os.environ.get("HAVEN_PORT", 5000)), threaded=True)
