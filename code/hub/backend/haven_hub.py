@@ -52,6 +52,7 @@ from bos import BOSDetector
 import registry
 import store
 import ventilation
+import window_advisor
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
 log = logging.getLogger("haven")
@@ -75,6 +76,9 @@ STORE = store.Store()   # local history (charts, History log); works with no int
 EVENT_LISTENERS.append(STORE.add_event)
 # fresh-air rate per room and room-to-room air movement, from the stored readings (ventilation.py)
 VENT = ventilation.Ventilation(STORE, lambda: list(room_names()))
+# open / close the window advice per room, from outdoor air (Open-Meteo) and the indoor readings
+WINDOW = window_advisor.WindowAdvisor(STORE, lambda: list(room_names()), lambda: snapshot()[0],
+                                      outdoor_co2_fn=lambda: VENT.result.get("outdoor_co2"))
 CLOUD = None            # the cloud link, when ~/.haven/cloud.env exists
 
 
@@ -597,6 +601,7 @@ def room_state(room_id, now):
     state["worst_metric"] = worst_metric
     state["co_exposure"] = round(co_exposure, 3)   # 1.0 = sustained-CO GET OUT
     state["ventilation"] = VENT.room(room_id)       # None until there is enough history
+    state["window"] = WINDOW.room(room_id)          # window advice; None before the first pass
     hush = HUSH.get(room_id)
     if hush:
         if now >= hush["until"] or state["alarm"] == 0 or state["alarm"] > hush["level"]:
@@ -1233,6 +1238,25 @@ def airflow_api():
     return jsonify({**VENT.result, "cameras": cams})
 
 
+@app.get("/api/window")
+def window_api():
+    """Window advice for every room (open / open_brief / keep_closed / close / none, with the
+    reasons), whether each window looks open, where rising pollution comes from, and the
+    outdoor air it was judged against."""
+    if not WINDOW.shown:
+        WINDOW.evaluate()
+    return jsonify(WINDOW.result())
+
+
+@app.post("/api/window/<room_id>")
+def window_set(room_id):
+    """Tell the hub a window is open or closed: {"open": true | false}, or null to go back to
+    guessing from the sensors."""
+    d = request.get_json(force=True, silent=True) or {}
+    WINDOW.set_manual(room_id, d.get("open"))
+    return jsonify(room=room_id, open=d.get("open"))
+
+
 @app.post("/api/system/restart")
 def system_restart():
     """Restart the Pi (needs passwordless sudo for reboot, as set up by pi/setup.sh)."""
@@ -1297,5 +1321,6 @@ if __name__ == "__main__":
     import cloud   # Supabase uploader: off unless ~/.haven/cloud.env exists (see code/cloud/README.md)
     CLOUD = cloud.start(snapshot, apply_command, EVENT_LISTENERS)
     VENT.start()
+    WINDOW.start()
     # HAVEN_PORT lets you test on a Mac, where port 5000 belongs to AirPlay Receiver
     app.run(host="0.0.0.0", port=int(os.environ.get("HAVEN_PORT", 5000)), threaded=True)
