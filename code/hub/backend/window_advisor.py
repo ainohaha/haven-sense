@@ -6,19 +6,23 @@ Combines the outdoor air measured within 2 miles (outdoor.py) with the indoor se
   | Advice       | Message                                   | When                                         |
   |--------------|-------------------------------------------|----------------------------------------------|
   | open         | Open a window                             | indoor stuffy/fumes/humid/smoky, outdoor air |
-  |              |                                           | measured and cleaner, not raining            |
+  |              |                                           | measured and cleaner, radar shows no rain    |
   | open_brief   | Open a window for 10 min                  | same, below 5 C or above 32 C outside        |
   | keep_closed  | Keep windows closed                       | indoor needs air, outdoor air measured poor  |
   | check_window | Airflow change: check for an open window  | the sensors show air changing as if a window |
   |              |                                           | opened (not confirmed)                       |
   | close        | Close the window                          | a window someone marked open, and outdoor    |
-  |              |                                           | air is poor or pollution is coming in        |
+  |              |                                           | air is poor, pollution is coming in, or the  |
+  |              |                                           | radar shows rain                             |
   | none         |                                           | anything else, a gas alarm, or no outdoor air|
 
 - A window counts as open only when someone says so (POST /api/window/<room>; a contact sensor
   could later). The sensors' guess only ever gives "check for an open window".
 - A new conclusion must hold HOLD_S (10 min) before the advice changes; "close" and
   "check_window" need SHORT_HOLD_S (2 min). During any gas alarm the advice steps aside at once.
+- Rain (NOAA MRMS radar, outdoor.py) errs towards a closed window: rain, or rain not known, means
+  no "open"; rain with a window marked open means "close". Exception: when the room's air is at
+  the danger level (CO2, VOC or PM2.5 at the hub's Danger limit), fresh air wins over rain.
 - Every change of advice is logged (event "window_advice", with the reasons and where each
   outdoor value came from); every "open"/"closed" from a person is logged (event "window").
 """
@@ -43,6 +47,8 @@ MANUAL_MAX_S = 6 * 3600         # "I opened / closed it" holds this long
 # Indoor needs: the Elevated levels of the hub's METRICS (passed in by haven_hub; these are only
 # the fallback for tests and must match docs/air_quality_thresholds.md)
 NEED_DEFAULT = {"co2": 1000.0, "voc": 250.0, "rh": 60.0, "pm25": 35.0}
+# Danger inside: fresh air wins over rain (the hub's Danger levels; fallback for tests)
+DANGER_DEFAULT = {"co2": 5000.0, "voc": 400.0, "pm25": 55.5}
 NEED_TEXT = {"co2": "stuffy (CO₂ {v:.0f} ppm)", "voc": "chemical fumes (VOC index {v:.0f})",
              "rh": "humid ({v:.0f} %)", "pm25": "smoky (PM2.5 {v:.0f} µg/m³)"}
 GAS_METRICS = ("co", "ch4_lel", "plume")
@@ -86,8 +92,25 @@ def indoor_needs(s, out, sources, need):
     return needs
 
 
-def decide(s, out, confirmed_open, possible, sources, need, spread_info=None):
+def indoor_danger(s, danger):
+    """[(metric, value)] at the hub's Danger level in this room right now."""
+    out = []
+    for m, lim in (danger or {}).items():
+        v = wi._med(s[m][-5:]) if m in s else None
+        if lim is not None and v is not None and v >= lim:
+            out.append((m, v))
+    return out
+
+
+def rain_text(out):
+    return f"raining outside: {outdoor_mod.describe(out, 'rain')}"
+
+
+def decide(s, out, confirmed_open, possible, sources, need, spread_info=None, danger=None):
     """The advice for one room right now (before the hold): (advice, [reasons])."""
+    toxic = indoor_danger(s, danger if danger is not None else DANGER_DEFAULT)
+    toxic_text = ", ".join(NEED_TEXT[m].format(v=v) for m, v in toxic if m in NEED_TEXT) + " inside, at the danger level"
+    rain = outdoor_mod.raining(out)
     if confirmed_open:
         reasons = []
         for k, v, _ in outdoor_mod.bad_reasons(out):
@@ -95,10 +118,14 @@ def decide(s, out, confirmed_open, possible, sources, need, spread_info=None):
         for m, d in sources.items():
             if d["verdict"] == "outside":
                 reasons.append(f"{outdoor_mod.LABEL[m]} coming in from outside ({d['base']:g} to {d['now']:g} {d['unit']}; {d['why']})")
+        if rain and not toxic:
+            reasons.append(rain_text(out))
         if reasons:
             if spread_info:
                 reasons.append(spread_info)
             return "close", reasons
+        if rain and toxic:
+            return "none", [rain_text(out) + "; " + toxic_text + ", so keep it open"]
         return "none", []
     needs = indoor_needs(s, out, sources, need)
     if needs and out is not None and outdoor_mod.has_air(out):
@@ -109,15 +136,18 @@ def decide(s, out, confirmed_open, possible, sources, need, spread_info=None):
         pm_in, pm_out = wi._med(s["pm25"][-5:]), outdoor_mod.value(out, "pm25")
         if any(m == "pm25" for m, _ in needs) and pm_out is not None and pm_in is not None and pm_out >= pm_in:
             return "keep_closed", [f"fine particles no lower outside: {outdoor_mod.describe(out, 'pm25')}"]
-        if outdoor_mod.value(out, "rain"):
-            return "none", ["raining outside"]
+        rain_note = []
+        if rain is not False:
+            if not toxic:
+                return "none", [rain_text(out) if rain else "rain not known (no radar reading in the last 10 min)"]
+            rain_note = [(rain_text(out) if rain else "rain not known") + "; " + toxic_text]
         reasons = [NEED_TEXT[m].format(v=v) for m, v in needs]
         reasons += [f"{outdoor_mod.LABEL[k]} outside: {outdoor_mod.describe(out, k)}"
                     for k in ("pm25", "o3", "no2", "pm10") if outdoor_mod.value(out, k) is not None]
         t = outdoor_mod.value(out, "temp")
         if t is not None and (t < outdoor_mod.BRIEF_BELOW_C or t > outdoor_mod.BRIEF_ABOVE_C):
-            return "open_brief", reasons + [f"{t:.0f} °C outside: {outdoor_mod.describe(out, 'temp')}"]
-        return "open", reasons
+            return "open_brief", reasons + [f"{t:.0f} °C outside: {outdoor_mod.describe(out, 'temp')}"] + rain_note
+        return "open", reasons + rain_note
     if possible:
         how = {"co2_fall": "CO₂ fell fast", "temp_toward_outside": "temperature moved towards outside"}
         return "check_window", [" and ".join(how.get(h, h) for h in possible["how"]) + " (not confirmed)"]
@@ -131,14 +161,16 @@ class WindowAdvisor:
 
     store: store.Store; rooms_fn() -> room ids; state_fn() -> the /api/state dict (for alarms);
     outdoor: outdoor.Outdoor; outdoor_co2_fn() -> ventilation.py's outdoor CO2 figure or None;
-    need: indoor Elevated levels; emit(kind, **data): the hub's event log."""
+    need: indoor Elevated levels; danger: indoor Danger levels (fresh air wins over rain);
+    emit(kind, **data): the hub's event log."""
 
     def __init__(self, store, rooms_fn, state_fn, outdoor=None, outdoor_co2_fn=lambda: None,
-                 need=None, emit=None):
+                 need=None, emit=None, danger=None):
         self.store, self.rooms_fn, self.state_fn = store, rooms_fn, state_fn
         self.outdoor = outdoor or outdoor_mod.Outdoor()
         self.outdoor_co2_fn = outdoor_co2_fn
         self.need = dict(need or NEED_DEFAULT)
+        self.danger = dict(danger or DANGER_DEFAULT)
         self.emit = emit or (lambda kind, **data: None)
         self.manual = {}        # room -> {"open": bool, "at": t}
         self.signs = {}         # room -> {"at", "how", "ach"}: the latest airflow change (unconfirmed)
@@ -209,7 +241,9 @@ class WindowAdvisor:
                             if later:
                                 spread_info = f"came in here first, then reached {later}"
                         break
-                advice, reasons = decide(s, out, confirmed_open, sign, sources, self.need, spread_info)
+                if confirmed_open or indoor_needs(s, out, sources, self.need):
+                    self.outdoor.want_rain(now)       # rain could change this room's advice: keep the radar fresh
+                advice, reasons = decide(s, out, confirmed_open, sign, sources, self.need, spread_info, self.danger)
                 if alarm:
                     advice, reasons = "none", ["gas alarm: follow the alarm instead"]
                 self._hold(r, advice, reasons, now, out, immediate=alarm)

@@ -193,6 +193,7 @@ WINDOW = window_advisor.WindowAdvisor(
     outdoor_co2_fn=lambda: VENT.result.get("outdoor_co2"),
     need={"co2": METRICS["co2"]["attention"], "voc": METRICS["voc"]["attention"],
           "rh": METRICS["rh"]["attention"], "pm25": METRICS["pm25"]["attention"]},
+    danger={"co2": METRICS["co2"]["danger"], "voc": METRICS["voc"]["danger"], "pm25": METRICS["pm25"]["danger"]},
     emit=lambda kind, **data: emit_event(kind, **data))
 
 # ---------------------------------------------------------------------------

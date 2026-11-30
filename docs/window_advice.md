@@ -31,7 +31,8 @@ Checked by running the PR's tests (10 pass) and four extra probes on its code.
    |---|---|---|---|
    | EPA AirNow, "Hourly Observations by Monitoring Site" (`/aq/data/`, still supported after the 2026-09-30 retirement of six older endpoints) | PM2.5 (NowCast), PM10, ozone, NO₂ from regulatory monitors in range | `AIRNOW_API_KEY` (free, docs.airnowapi.org) | Likely nearest: MassDEP Boston - Kenmore Square, about 1.8 mi (PM2.5, NO₂; confirmed live, see below) |
    | PurpleAir API v1 | PM2.5 only, outdoor sensors in range, used only when no AirNow monitor has PM2.5 in range | `PURPLEAIR_API_KEY` (paid points, develop.purpleair.com) | Corrected with EPA's US-wide equation, PM2.5 = 0.524 × PA(cf_1, mean of channels A and B) − 0.0862 × RH + 5.75 (Barkjohn et al. 2021, AMT 14, 4617, Eq. 10); used only when channels A and B differ by < 5 µg/m³ or < 61 % (the paper's rule). The equation was fitted on 24 h averages and EPA's smoke map now uses a newer correction, so PurpleAir values are labelled as corrected sensor data. PurpleAir PM10 is not used (no EPA correction). |
-   | Synoptic (MesoWest networks), `stations/latest` | Air temperature, humidity, rain in the last hour from the nearest station in range | `SYNOPTIC_TOKEN` (generated from a Synoptic API key; 14-day trial, then paid) | Synoptic's range check removes implausible values |
+   | Synoptic (MesoWest networks), `stations/latest` | Air temperature and humidity from the nearest station in range | `SYNOPTIC_TOKEN` (generated from a Synoptic API key; 14-day trial, then paid) | Synoptic's range check removes implausible values |
+   | NOAA MRMS (Multi-Radar Multi-Sensor), `PrecipRate`, from NOAA's open data on AWS (`noaa-mrms-pds`) | Rain: radar precipitation rate at the surface, mm/h | none | A new national file every 2 min on a 0.01° grid (about 1.1 × 0.8 km here); SEAS's cell centre is 0.24 km from the site. Rain = any rate above 0 in that cell or the 8 around it (about 3.3 × 2.5 km, inside the radius). Units and the codes -1 (missing) and -3 (no radar coverage) from NSSL's MRMS GRIB2 table. Snow counts too. Each file is about 1.3 MB, so it is fetched only while rain could change the advice (a stuffy room or a window marked open), every 2 min. Read with `eccodes` (`pip install eccodes`; ARM64 wheels for Python 3.11 and 3.13 exist). |
 
    Keys go in `~/.haven/outdoor.env` on the Pi (`KEY=value` lines) or in the environment. A source without a key is skipped and listed in the advice's `outdoor_error`. The site location is sent to the three services.
 3. **Window state is inferred and shown only as a check.** A fast CO₂ fall, or the room temperature moving quickly towards the measured outdoor temperature, gives **"Airflow change: check for an open window"** (shown up to 30 minutes after the change). It never states that a window is open. A person can mark a window open or closed (`POST /api/window/<room>`, logged); only then does Haven treat it as open.
@@ -45,7 +46,7 @@ Checked by running the PR's tests (10 pass) and four extra probes on its code.
 7. **Smaller:**
    - limits read from the hub's thresholds;
    - unknown rooms refused (404);
-   - no "open" while it is raining (reason shown);
+   - rain from NOAA radar (MRMS), erring towards a closed window: rain, or no radar reading in the last 10 minutes, means no "open"; rain with a window marked open means "close". Exception: when the room is at the hub's Danger level for CO₂ (5000 ppm), VOC (index 400) or PM2.5 (55.5 µg/m³), fresh air wins over rain (the reason says so). CO and methane are handled by the gas alarm, which the advice already steps aside for;
    - units in every reason.
 8. **Bug fixed in the opening detector:** it dated an opening to the highest CO₂ reading in the last 30 minutes, which on a flat, noisy plateau could be half an hour early. It now dates it to the end of the plateau just before the fast fall.
 
@@ -53,25 +54,26 @@ Checked by running the PR's tests (10 pass) and four extra probes on its code.
 
 | Advice | Message | When |
 |---|---|---|
-| `open` | Open a window | Indoor stuffy, fumes, humid or smoky; outdoor measured and cleaner; not raining |
+| `open` | Open a window | Indoor stuffy, fumes, humid or smoky; outdoor measured and cleaner; radar shows no rain (or the room is at the danger level) |
 | `open_brief` | Open a window for 10 min | Same, but below 5 °C or above 32 °C outside (Synoptic) |
 | `keep_closed` | Keep windows closed | Indoor needs air but outdoor measured air is poor |
 | `check_window` | Airflow change: check for an open window | Sensors suggest an opening (not confirmed) |
-| `close` | Close the window | A window marked open, and outdoor air is poor or pollution is coming in from outside |
+| `close` | Close the window | A window marked open, and outdoor air is poor, pollution is coming in from outside, or the radar shows rain (unless the room is at the danger level) |
 | `none` | (nothing) | Anything else, any gas alarm, or no outdoor air measured within 2 miles |
 
 ## Tests
 
-`code/hub/backend/test_window.py`, 24 tests, all passing with the same noise every run.
+`code/hub/backend/test_window.py`, 35 tests, all passing with the same noise every run.
 
 | Area | Tests |
 |---|---|
-| Advice | stuffy plus clean outside gives "open"; cold gives "open for 10 min"; poor outdoor air gives "keep closed"; nothing measured, or weather only, never gives "open"; rain blocks "open" |
+| Advice | stuffy plus clean outside gives "open"; cold gives "open for 10 min"; poor outdoor air gives "keep closed"; nothing measured, or weather only, never gives "open"; rain, or rain not known, blocks "open"; marked open plus rain gives "close"; danger level inside opens despite rain and keeps a marked window open; the radar is only downloaded when rain matters |
 | Window check | an airflow change gives only "check for an open window"; a heating setback is never "close"; a guessed opening never claims "from outside" |
 | Marked open | a mark shows at once; marked open with smoke coming in gives "close", with the spread to the next room; marked open with poor outdoor air gives "close"; marked open with outdoor unknown gives no "outside" |
 | Sources | the NOx index is never compared with NO₂; cooking counts as inside |
 | Safety and input | a gas alarm hides the advice at once; an unknown room gets 404 |
 | Outdoor parsers | AirNow (radius, -999, stale, nearest); PurpleAir (EPA equation, channel check, indoor and far sensors); AirNow takes precedence over PurpleAir; Synoptic (nearest station, stale); missing keys are reported, not guessed; live answer shapes from 2026-11-30 |
+| Radar rain | newest file within 10 min from the bucket listing; rain in a neighbouring cell counts; no coverage or missing at the site, or an old file, is "unknown", not "dry"; download and decoder errors reported; a real MRMS file (2026-11-30 03:56 UTC, cropped to the 11 × 11 cells around SEAS) decodes |
 
 ## Live check for SEAS (2026-11-30)
 
@@ -100,13 +102,19 @@ A test with trimmed copies of these answers was added (`test_live_answer_shapes_
 
 **PurpleAir:** not asked during `fetch`, because AirNow had PM2.5 in range (as designed). Queried separately: 30 outdoor sensors in the search box, 24 within 2 miles. If AirNow PM2.5 were missing, the parser would use sensor 302013 ("O18", 0.46 km), A/B check passed (12.0 and 13.8 µg/m³, 14 %), corrected PM2.5 7.2 µg/m³, which agrees with Kenmore's 7.3. The nearest sensor is 301975 ("O23", 0.44 km; A/B check passed, 8.8 and 15.2 µg/m³, 53 % < 61 %), but sensors less than 0.05 km apart count as equally near and the newer reading wins, so O18 was chosen.
 
-**Synoptic:** one station in range, D7355 (CWOP). It reports temperature and humidity, not rain.
+**Synoptic:** one station in range, D7355 (CWOP). It reports temperature and humidity, and rain only as totals over 24 h and since midnight (no 1-hour total). Haven does not use its rain.
 
 ### Still unknown
 
 - PM10: no AirNow monitor within 2 miles reports it (PurpleAir PM10 is not used).
 - Ozone: no AirNow monitor within 2 miles reports it.
-- Rain: D7355 does not report `precip_accum_one_hour`, so the "no open while raining" rule cannot act at SEAS with this station.
+- Rain: no station within 2 miles reports a 1-hour rain total. A search of 5 miles (2026-11-30) found D7355 (daily totals only), MUDM3 (HADS, 3.1 km, running total), F2140 and F9998 (CWOP, 3.4 and 3.8 km), and a Northeastern University gauge (0518W, 4.4 km) that read 542 mm since midnight while every gauge around it read 0, unflagged. **Rain now comes from NOAA radar instead** (see below).
+
+### Radar rain check (2026-11-30)
+
+- Live: `fetch_rain()` at 04:11 UTC took 1.2 s; newest file `MRMS_PrecipRate_00.00_20261130-040800` (3 min old); SEAS's cell 42.365, -71.125, 0.24 km away; 0 mm/h in all 9 cells.
+- Lookup checked on 4 cells where it was raining elsewhere in the US (2.1 to 5.3 mm/h): the same value and cell as eccodes' own nearest-point search, and all read as rain.
+- Not yet seen at SEAS: a rainy day. The first one is worth checking against what people see outside.
 
 The advice therefore rests on PM2.5 and NO₂ (Kenmore Sq) and temperature and humidity (D7355).
 
@@ -114,5 +122,5 @@ The advice therefore rests on PM2.5 and NO₂ (Kenmore Sq) and temperature and h
 
 - Screens (touchscreen and phone): Jessy.
 - Keys on the Pi (AirNow, PurpleAir, Synoptic). The live check above was run from a cloud session; repeat it once on the Pi.
-- Rain at SEAS: no station within 2 miles reports it (see Live check).
+- Rain: the first rainy day at SEAS, check the radar reading against the view outside. Install `eccodes` on the Pi (the updater tries; without it rain is unknown, so no "open" advice).
 - Calibration in a real room: how often "check for an open window" appears when no window was opened.

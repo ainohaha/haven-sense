@@ -225,7 +225,7 @@ PURPLEAIR_API_KEY=...
 SYNOPTIC_TOKEN=...
 ```
 
-Without them the advice stays empty, by design. Screens: not yet (Jessy).
+Without them the advice stays empty, by design. Rain comes from NOAA radar (MRMS, no key) and needs `eccodes` in the hub's venv (`~/haven/bin/pip install eccodes`; the updater does this). Screens: not yet (Jessy).
 
 ## 5. History (short)
 

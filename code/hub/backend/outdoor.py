@@ -9,9 +9,16 @@
       paper's cleaning rule). Used for PM2.5 only when no AirNow monitor is in range. PM10 from
       PurpleAir is not used (no EPA correction).  Key: PURPLEAIR_API_KEY.
   Synoptic (MesoWest station networks), /v2/stations/latest:
-      air temperature, relative humidity and rain in the last hour from the nearest station within
-      the radius that reports each (Synoptic's own range check removes implausible values).
+      air temperature and relative humidity from the nearest station within the radius that
+      reports each (Synoptic's own range check removes implausible values).
       Token: SYNOPTIC_TOKEN (generated from a Synoptic API key).
+  NOAA MRMS (Multi-Radar Multi-Sensor), PrecipRate, from NOAA's open data on AWS (noaa-mrms-pds):
+      radar precipitation rate at the surface in mm/h, a new national file every 2 minutes on a
+      0.01 degree grid (about 1.1 x 0.8 km here). Rain = any rate above 0 in the site's cell or the 8
+      cells around it (about 3.3 x 2.5 km, inside the radius). Units and the missing (-1) and
+      no-coverage (-3) codes from NSSL's MRMS GRIB2 table. Snow counts too. No key. Each file is
+      about 1.3 MB, so it is only fetched while rain could change the advice (Rain.want), every
+      RAIN_EVERY_S. Needs the eccodes package (pip install eccodes) to read the GRIB2 files.
 
 Keys go in the environment or in ~/.haven/outdoor.env (KEY=value lines). A source without a key is
 skipped and said so in `errors`. Nothing older than MAX_AGE_S and nothing farther than RADIUS_KM is
@@ -20,14 +27,16 @@ window" without measured outdoor air.
 
 Site: Harvard SEAS, Science and Engineering Complex, 150 Western Ave, Allston, MA
 (42.3631, -71.1263, OpenStreetMap); HAVEN_LAT / HAVEN_LON override it. The site location is sent
-to AirNow, PurpleAir and Synoptic with each request.
+to AirNow, PurpleAir and Synoptic with each request (not to AWS: the whole national file is read).
 """
 
 import datetime as dt
+import gzip
 import json
 import logging
 import math
 import os
+import re
 import threading
 import time
 import urllib.parse
@@ -48,16 +57,22 @@ USER_AGENT = "HavenHub/2.5 (home air-quality monitor; window advice)"
 AIRNOW_URL = "https://www.airnowapi.org/aq/data/"
 PURPLEAIR_URL = "https://api.purpleair.com/v1/sensors"
 SYNOPTIC_URL = "https://api.synopticdata.com/v2/stations/latest"
+MRMS_URL = "https://noaa-mrms-pds.s3.amazonaws.com"
+MRMS_PRODUCT = "PrecipRate_00.00"
+RAIN_EVERY_S = 2 * 60       # MRMS makes a file every 2 minutes
+RAIN_MAX_AGE_S = 10 * 60    # older radar is "rain unknown"
+RAIN_WANT_S = 5 * 60        # keep checking this long after the advice last needed to know
+MRMS_CELLS = 1              # the site's cell and this many cells around it (1 = 3 x 3)
 
 # AirNow parameter -> (our key, expected unit)
 AIRNOW_PARAMS = {"PM25": ("pm25", "UG/M3"), "PM10": ("pm10", "UG/M3"), "OZONE": ("o3", "PPB"), "NO2": ("no2", "PPB")}
-UNIT_TEXT = {"pm25": "µg/m³", "pm10": "µg/m³", "o3": "ppb", "no2": "ppb", "temp": "°C", "rh": "%"}
+UNIT_TEXT = {"pm25": "µg/m³", "pm10": "µg/m³", "o3": "ppb", "no2": "ppb", "temp": "°C", "rh": "%", "rain": "mm/h"}
 
 # Poor outside: don't let that air in (AirNow / corrected units).
 #   PM2.5 35 ug/m3 (EPA 24-h standard), PM10 155 ug/m3 (AQI "unhealthy for sensitive groups"),
 #   ozone 70 ppb (EPA 8-h standard), NO2 100 ppb (EPA 1-h standard).
 BAD = {"pm25": 35.0, "pm10": 155.0, "o3": 70.0, "no2": 100.0}
-LABEL = {"pm25": "fine particles", "pm10": "dust", "o3": "ozone", "no2": "NO₂"}
+LABEL = {"pm25": "fine particles", "pm10": "dust", "o3": "ozone", "no2": "NO₂", "rain": "rain"}
 # Too cold or hot to leave a window open long: open it briefly instead
 BRIEF_BELOW_C, BRIEF_ABOVE_C = 5.0, 32.0
 
@@ -238,7 +253,7 @@ def parse_purpleair(js, now, lat=LAT, lon=LON):
 
 
 # ---------------------------------------------------------------- Synoptic
-SYN_VARS = {"air_temp": "temp", "relative_humidity": "rh", "precip_accum_one_hour": "rain"}
+SYN_VARS = {"air_temp": "temp", "relative_humidity": "rh"}     # rain comes from radar (MRMS)
 
 
 def synoptic_url(token, lat=LAT, lon=LON):
@@ -249,7 +264,7 @@ def synoptic_url(token, lat=LAT, lon=LON):
 
 
 def parse_synoptic(js, now, lat=LAT, lon=LON):
-    """Synoptic latest -> {temp, rh, rain} from the nearest station reporting each, within the radius."""
+    """Synoptic latest -> {temp, rh} from the nearest station reporting each, within the radius."""
     best = {}
     for st in (js or {}).get("STATION") or []:
         slat, slon = _num(st.get("LATITUDE")), _num(st.get("LONGITUDE"))
@@ -265,17 +280,115 @@ def parse_synoptic(js, now, lat=LAT, lon=LON):
             observed = _utc_epoch((ob or {}).get("date_time"))
             if key is None or v is None or observed is None or now - observed > MAX_AGE_S:
                 continue
-            if key == "rain":
-                obs_v, unit = v > 0, ""
-            else:
-                obs_v, unit = round(v, 1), UNIT_TEXT[key]
-            obs = dict(value=obs_v, unit=unit, source="Synoptic", method="station observation",
-                       detail=f"{v:g} mm last hour" if key == "rain" else None,
+            obs = dict(value=round(v, 1), unit=UNIT_TEXT[key], source="Synoptic", method="station observation",
                        site=st.get("NAME"), agency=f"network {st.get('MNET_ID')}" if st.get("MNET_ID") else None,
                        id=st.get("STID"), distance_km=round(d, 2), observed=observed)
             if _better(best.get(key), obs):
                 best[key] = obs
     return best
+
+
+# ---------------------------------------------------------------- NOAA MRMS radar rain
+MRMS_KEY_TIME = re.compile(r"_(\d{8})-(\d{6})\.grib2\.gz$")
+
+
+def mrms_key_time(key):
+    """'..._20261130-035600.grib2.gz' -> UTC epoch, or None."""
+    m = MRMS_KEY_TIME.search(key or "")
+    if not m:
+        return None
+    return dt.datetime.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M%S").replace(tzinfo=dt.timezone.utc).timestamp()
+
+
+def mrms_list_url(now):
+    """The bucket listing of files newer than RAIN_MAX_AGE_S, from the day folder of that moment."""
+    since = dt.datetime.fromtimestamp(now - RAIN_MAX_AGE_S, dt.timezone.utc)
+    day = since.strftime("%Y%m%d")
+    prefix = f"CONUS/{MRMS_PRODUCT}/{day}/"
+    after = f"{prefix}MRMS_{MRMS_PRODUCT}_{since:%Y%m%d-%H%M%S}"
+    return f"{MRMS_URL}/?{urllib.parse.urlencode({'list-type': '2', 'prefix': prefix, 'start-after': after})}"
+
+
+def mrms_latest_key(listing_xml, now):
+    """The newest file in a bucket listing that is no older than RAIN_MAX_AGE_S, or None."""
+    keys = [k for k in re.findall(r"<Key>([^<]+)</Key>", listing_xml or "")
+            if (mrms_key_time(k) or 0) >= now - RAIN_MAX_AGE_S]
+    return max(keys, key=mrms_key_time) if keys else None
+
+
+def read_mrms(grib, lat=LAT, lon=LON, cells=MRMS_CELLS):
+    """GRIB2 bytes -> {"center", "around": [[...]], "cell_lat", "cell_lon", "valid"}: the site's cell and its
+    neighbours. Needs eccodes."""
+    import eccodes   # only needed here; the rest of Haven runs without it
+    h = eccodes.codes_new_from_message(grib)
+    try:
+        g = lambda k: eccodes.codes_get(h, k)
+        ni, nj = g("Ni"), g("Nj")
+        lat0, lon0 = g("latitudeOfFirstGridPointInDegrees"), g("longitudeOfFirstGridPointInDegrees")
+        di, dj = g("iDirectionIncrementInDegrees"), g("jDirectionIncrementInDegrees")
+        valid = dt.datetime.strptime(f"{g('dataDate'):08d}{g('dataTime'):04d}", "%Y%m%d%H%M") \
+            .replace(tzinfo=dt.timezone.utc).timestamp()
+        values = eccodes.codes_get_values(h)
+    finally:
+        eccodes.codes_release(h)
+    j, i = round((lat0 - lat) / dj), round((lon % 360 - lon0) / di)      # rows run north to south
+    if not (cells <= j < nj - cells and cells <= i < ni - cells):
+        raise ValueError("site outside the MRMS grid")
+    around = [[float(values[(j + dj_) * ni + i + di_]) for di_ in range(-cells, cells + 1)]
+              for dj_ in range(-cells, cells + 1)]
+    return dict(center=around[cells][cells], around=around, cell_lat=lat0 - j * dj,
+                cell_lon=(lon0 + i * di + 180) % 360 - 180, valid=valid)
+
+
+def parse_mrms(cell, key, now, lat=LAT, lon=LON):
+    """read_mrms() result -> {"rain": observation}; the value is the highest rate around the site in mm/h.
+    -1 (missing) or -3 (no radar coverage) at the site itself is an error, not "dry"."""
+    if cell["center"] < 0:
+        raise ValueError("no radar coverage at the site" if cell["center"] <= -3 else "radar value missing at the site")
+    if now - cell["valid"] > RAIN_MAX_AGE_S:
+        raise ValueError("radar file too old")
+    rates = [v for row in cell["around"] for v in row if v >= 0]
+    top = max(rates)
+    return {"rain": dict(value=round(top, 1), unit="mm/h", source="NOAA MRMS", method="radar precipitation rate (2-min)",
+                         detail=f"site cell {cell['center']:g} mm/h, highest of the {len(rates)} cells around it {top:g} mm/h",
+                         site=f"radar cell {cell['cell_lat']:.3f}, {cell['cell_lon']:.3f} and neighbours",
+                         agency="NOAA/NSSL", id=f"cell {cell['cell_lat']:.3f},{cell['cell_lon']:.3f}",
+                         file=key.rsplit("/", 1)[-1],
+                         distance_km=round(distance_km(lat, lon, cell["cell_lat"], cell["cell_lon"]), 2),
+                         observed=cell["valid"])}
+
+
+def _get_text(url):
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(req, timeout=TIMEOUT_S) as r:
+        return r.read().decode()
+
+
+def _get_bytes(url):
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        return r.read()
+
+
+def fetch_rain(now=None, get_text=_get_text, get_bytes=_get_bytes, read=read_mrms):
+    """The latest MRMS rain rate around the site -> {"at", "obs": {"rain": ...}, "errors": [...]}."""
+    now = now or time.time()
+    try:
+        key = mrms_latest_key(get_text(mrms_list_url(now)), now)
+        if key is None:
+            raise ValueError("no radar file in the last 10 minutes")
+        cell = read(gzip.decompress(get_bytes(f"{MRMS_URL}/{key}")))
+        return {"at": now, "obs": parse_mrms(cell, key, now), "errors": []}
+    except ImportError:
+        return {"at": now, "obs": {}, "errors": ["MRMS rain: eccodes not installed (pip install eccodes)"]}
+    except Exception as e:
+        return {"at": now, "obs": {}, "errors": [f"MRMS rain: {e}"]}
+
+
+def raining(o):
+    """True / False from the radar, or None when rain is not known."""
+    v = value(o, "rain")
+    return None if v is None else v > 0
 
 
 # ---------------------------------------------------------------- all together
@@ -314,7 +427,7 @@ def fetch(now=None, key_map=None, get=None):
 
 
 def value(o, key):
-    """A plain number (bool for rain) from an outdoor reading, or None."""
+    """A plain number from an outdoor reading, or None."""
     ob = ((o or {}).get("obs") or {}).get(key)
     return None if ob is None else ob["value"]
 
@@ -340,44 +453,101 @@ def describe(o, key):
 
 def sources(o):
     """Where each outdoor value came from (stored with every advice change, for the audit trail)."""
-    keep = ("value", "unit", "source", "method", "site", "agency", "id", "distance_km", "observed")
+    keep = ("value", "unit", "source", "method", "site", "agency", "id", "distance_km", "observed", "file", "detail")
     return {k: {f: ob.get(f) for f in keep} for k, ob in ((o or {}).get("obs") or {}).items()}
 
 
-class Outdoor:
-    """Keeps the latest outdoor reading fresh in the background."""
+class Rain:
+    """Keeps the radar rain rate fresh, but only downloads while someone needs it (want())."""
 
-    def __init__(self, fetch_fn=fetch, on_reading=None):
+    def __init__(self, fetch_fn=fetch_rain, on_reading=None):
         self.fetch_fn = fetch_fn
-        self.on_reading = on_reading      # called with each new reading (the hub stores it in history)
+        self.on_reading = on_reading
         self.latest = None
         self.error = None
+        self.wanted_until = 0.0
+        self.last_try = 0.0
         self._started = False
 
+    def want(self, now=None):
+        self.wanted_until = (now or time.time()) + RAIN_WANT_S
+
     def refresh(self, now=None):
-        try:
-            r = self.fetch_fn(now or time.time())
+        now = now or time.time()
+        self.last_try = now
+        r = self.fetch_fn(now)
+        if r.get("obs"):
             self.latest = r
-            self.error = "; ".join(r.get("errors") or []) or None
-            if self.on_reading and r.get("obs"):
+            if self.on_reading:
                 self.on_reading(r)
-        except Exception as e:     # no internet ...
-            self.error = str(e)
-            log.warning("outdoor: %s", e)
+        self.error = "; ".join(r.get("errors") or []) or None
 
     def get(self, now=None):
-        """The latest reading with only observations younger than MAX_AGE_S, or None if none are."""
+        """{"rain": observation} if the radar reading is recent, else {}."""
         now = now or time.time()
-        if not self.latest:
-            return None
-        fresh = {k: ob for k, ob in (self.latest.get("obs") or {}).items()
-                 if ob.get("observed") and now - ob["observed"] <= MAX_AGE_S}
-        return {**self.latest, "obs": fresh} if fresh else None
+        ob = ((self.latest or {}).get("obs") or {}).get("rain")
+        return {"rain": ob} if ob and now - ob["observed"] <= RAIN_MAX_AGE_S else {}
 
     def start(self):
         if self._started:
             return
         self._started = True
+
+        def loop():
+            while True:
+                now = time.time()
+                if now < self.wanted_until and now - self.last_try >= RAIN_EVERY_S:
+                    try:
+                        self.refresh(now)
+                    except Exception as e:
+                        self.error = f"MRMS rain: {e}"
+                time.sleep(10)
+
+        threading.Thread(target=loop, daemon=True, name="rain").start()
+
+
+class Outdoor:
+    """Keeps the latest outdoor reading fresh in the background (and the radar rain, on demand)."""
+
+    def __init__(self, fetch_fn=fetch, on_reading=None, rain=None):
+        self.fetch_fn = fetch_fn
+        self.on_reading = on_reading      # called with each new reading (the hub stores it in history)
+        self.rain = rain or Rain(on_reading=on_reading)
+        self.latest = None
+        self.air_error = None
+        self._started = False
+
+    @property
+    def error(self):
+        return "; ".join(e for e in (self.air_error, self.rain.error) if e) or None
+
+    def want_rain(self, now=None):
+        self.rain.want(now)
+
+    def refresh(self, now=None):
+        try:
+            r = self.fetch_fn(now or time.time())
+            self.latest = r
+            self.air_error = "; ".join(r.get("errors") or []) or None
+            if self.on_reading and r.get("obs"):
+                self.on_reading(r)
+        except Exception as e:     # no internet ...
+            self.air_error = str(e)
+            log.warning("outdoor: %s", e)
+
+    def get(self, now=None):
+        """The latest reading with only observations younger than MAX_AGE_S, or None if none are."""
+        now = now or time.time()
+        fresh = {k: ob for k, ob in ((self.latest or {}).get("obs") or {}).items()
+                 if ob.get("observed") and now - ob["observed"] <= (RAIN_MAX_AGE_S if k == "rain" else MAX_AGE_S)}
+        fresh.update(self.rain.get(now))
+        return {**(self.latest or {"at": now}), "obs": fresh} if fresh else None
+
+    def start(self):
+        if self._started:
+            return
+        self._started = True
+        self.rain.start()
 
         def loop():
             while True:

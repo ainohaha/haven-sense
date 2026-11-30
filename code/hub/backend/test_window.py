@@ -4,7 +4,9 @@ the three outdoor-data parsers on sample answers.
 Each advice scenario writes 40 minutes of readings (every 10 s) into a temporary history database,
 gives the advisor a fixed set of outdoor observations, and checks the advice.
 """
+import gzip
 import json
+import os
 import random
 
 import pytest
@@ -22,8 +24,13 @@ def ob(value, unit="", source="AirNow (EPA)", site="Boston - Kenmore Sq", km=2.9
                 id="25-025-0002", distance_km=km, observed=NOW - 1800)
 
 
+def rain_ob(rate, age_s=60):
+    return dict(value=rate, unit="mm/h", source="NOAA MRMS", method="test", site="radar cell 42.365, -71.125",
+                agency="NOAA/NSSL", id="cell 42.365,-71.125", distance_km=0.24, observed=NOW - age_s)
+
+
 CLEAN = {"pm25": ob(6.0, "µg/m³"), "no2": ob(15.0, "ppb"), "temp": ob(10.0, "°C", "Synoptic", "Allston", 1.1),
-         "rh": ob(60.0, "%", "Synoptic", "Allston", 1.1), "rain": ob(False, "", "Synoptic", "Allston", 1.1)}
+         "rh": ob(60.0, "%", "Synoptic", "Allston", 1.1), "rain": rain_ob(0.0)}
 
 
 def fill(st, room, fn, minutes=40):
@@ -116,8 +123,51 @@ def test_weather_only_is_not_enough_to_open(st):
 
 def test_raining_no_open(st):
     fill(st, "bedroom", lambda m: dict(co2=1300.0))
-    r = run(advisor(st, ["bedroom"], obs={**CLEAN, "rain": ob(True, "", "Synoptic", "Allston", 1.1)}))["bedroom"]
-    assert r["advice"] == "none" and r["reasons"] == ["raining outside"]
+    r = run(advisor(st, ["bedroom"], obs={**CLEAN, "rain": rain_ob(1.2)}))["bedroom"]
+    assert r["advice"] == "none" and r["reasons"][0].startswith("raining outside: 1.2 mm/h (radar cell")
+
+
+def test_rain_unknown_no_open(st):
+    """No radar reading, or one older than 10 minutes: err towards a closed window."""
+    fill(st, "bedroom", lambda m: dict(co2=1300.0))
+    no_rain = {k: v for k, v in CLEAN.items() if k != "rain"}
+    for obs in (no_rain, {**CLEAN, "rain": rain_ob(0.0, age_s=outdoor.RAIN_MAX_AGE_S + 60)}):
+        r = run(advisor(st, ["bedroom"], obs=obs))["bedroom"]
+        assert r["advice"] == "none" and r["reasons"] == ["rain not known (no radar reading in the last 10 min)"]
+
+
+def test_marked_open_and_raining_says_close(st):
+    fill(st, "bedroom", lambda m: {})
+    adv = advisor(st, ["bedroom"], obs={**CLEAN, "rain": rain_ob(0.4)})
+    adv.set_manual("bedroom", True, now=NOW - 20 * 60)
+    r = run(adv, hold=wa.SHORT_HOLD_S)["bedroom"]
+    assert r["advice"] == "close" and r["reasons"][0].startswith("raining outside: 0.4 mm/h")
+
+
+def test_danger_inside_opens_despite_rain(st):
+    fill(st, "bedroom", lambda m: dict(co2=5600.0))
+    r = run(advisor(st, ["bedroom"], obs={**CLEAN, "rain": rain_ob(3.0)}))["bedroom"]
+    assert r["advice"] == "open"
+    assert any(x.startswith("raining outside") and "danger level" in x for x in r["reasons"])
+
+
+def test_marked_open_raining_but_danger_inside_keeps_it_open(st):
+    fill(st, "bedroom", lambda m: dict(pm25=70.0))
+    adv = advisor(st, ["bedroom"], obs={**CLEAN, "rain": rain_ob(2.0)})
+    adv.set_manual("bedroom", True, now=NOW - 20 * 60)
+    r = run(adv, hold=wa.SHORT_HOLD_S)["bedroom"]
+    assert r["advice"] == "none" and "keep it open" in r["reasons"][0] and "PM2.5 70" in r["reasons"][0]
+
+
+def test_radar_only_requested_when_rain_matters(st):
+    fill(st, "quiet", lambda m: {})
+    adv = advisor(st, ["quiet"])
+    adv.evaluate(NOW)
+    assert adv.outdoor.rain.wanted_until == 0            # nothing depends on rain: no 1.3 MB downloads
+    fill(st, "stuffy", lambda m: dict(co2=1300.0))
+    adv = advisor(st, ["stuffy"])
+    adv.evaluate(NOW)
+    assert adv.outdoor.rain.wanted_until > NOW
 
 
 def test_airflow_change_only_asks_to_check(st):
@@ -342,3 +392,76 @@ def test_live_answer_shapes_2026_11_30():
     sy = outdoor.parse_synoptic(synoptic, now)
     assert sy["temp"]["value"] == 7.2 and sy["rh"]["value"] == 84.0 and sy["temp"]["id"] == "D7355"
     assert 2.3 < sy["temp"]["distance_km"] < 2.35 and "rain" not in sy
+
+
+# ---------------------------------------------------------------- radar rain (NOAA MRMS)
+MRMS_KEY = "CONUS/PrecipRate_00.00/20261130/MRMS_PrecipRate_00.00_20261130-035600.grib2.gz"
+MRMS_T = outdoor._utc_epoch("2026-11-30T03:56:00")
+FIXTURE = os.path.join(os.path.dirname(__file__), "testdata", "mrms_preciprate_seas_20261130-035600.grib2")
+
+
+def cell(center=0.0, around=None, valid=MRMS_T):
+    around = around or [[0.0, 0.0, 0.0], [0.0, center, 0.0], [0.0, 0.0, 0.0]]
+    return dict(center=center, around=around, cell_lat=42.365, cell_lon=-71.125, valid=valid)
+
+
+def test_mrms_listing_newest_recent_file():
+    assert outdoor.mrms_key_time(MRMS_KEY) == MRMS_T
+    url = outdoor.mrms_list_url(MRMS_T + 60)
+    assert "prefix=CONUS%2FPrecipRate_00.00%2F20261130%2F" in url and "start-after=" in url and "20261130-034700" in url
+    xml = "".join(f"<Key>CONUS/PrecipRate_00.00/20261130/MRMS_PrecipRate_00.00_20261130-{t}.grib2.gz</Key>"
+                  for t in ("033000", "035400", "035600"))
+    assert outdoor.mrms_latest_key(xml, MRMS_T + 60) == MRMS_KEY
+    assert outdoor.mrms_latest_key(xml, MRMS_T + 11 * 60) is None          # newest is 11 min old
+
+
+def test_mrms_rain_in_a_neighbouring_cell_counts():
+    obs = outdoor.parse_mrms(cell(around=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 2.4]]), MRMS_KEY, MRMS_T + 60)
+    rain = obs["rain"]
+    assert rain["value"] == 2.4 and outdoor.raining({"obs": obs}) is True
+    assert rain["id"] == "cell 42.365,-71.125" and rain["file"].endswith("035600.grib2.gz") and rain["observed"] == MRMS_T
+    assert 0.2 < rain["distance_km"] < 0.3
+    dry = outdoor.parse_mrms(cell(around=[[-3.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]), MRMS_KEY, MRMS_T + 60)
+    assert dry["rain"]["value"] == 0.0 and outdoor.raining({"obs": dry}) is False   # no coverage next door is ignored
+
+
+def test_mrms_no_coverage_or_old_is_unknown_not_dry():
+    for c, why in ((cell(center=-3.0), "no radar coverage"), (cell(center=-1.0), "missing"),
+                   (cell(valid=MRMS_T - outdoor.RAIN_MAX_AGE_S - 60), "too old")):
+        with pytest.raises(ValueError, match=why):
+            outdoor.parse_mrms(c, MRMS_KEY, MRMS_T + 60)
+    assert outdoor.raining(None) is None
+
+
+def test_fetch_rain_end_to_end_and_errors():
+    xml = f"<Key>{MRMS_KEY}</Key>"
+    got = outdoor.fetch_rain(MRMS_T + 60, get_text=lambda u: xml, get_bytes=lambda u: gzip.compress(b"grib"),
+                             read=lambda b: cell(center=0.8) if b == b"grib" else None)
+    assert got["obs"]["rain"]["value"] == 0.8 and got["errors"] == []
+
+    def no_eccodes(b):
+        raise ImportError("eccodes")
+    got = outdoor.fetch_rain(MRMS_T + 60, get_text=lambda u: xml, get_bytes=lambda u: gzip.compress(b"x"), read=no_eccodes)
+    assert got["obs"] == {} and "eccodes not installed" in got["errors"][0]
+    got = outdoor.fetch_rain(MRMS_T + 60, get_text=lambda u: "", get_bytes=None)
+    assert got["obs"] == {} and "no radar file" in got["errors"][0]
+
+
+def test_rain_checker_freshness_and_errors():
+    r = outdoor.Rain(fetch_fn=lambda now: {"at": now, "obs": outdoor.parse_mrms(cell(center=0.0), MRMS_KEY, now), "errors": []})
+    r.refresh(MRMS_T + 60)
+    o = outdoor.Outdoor(fetch_fn=lambda now: None, rain=r)
+    assert outdoor.raining(o.get(MRMS_T + 120)) is False
+    assert o.get(MRMS_T + outdoor.RAIN_MAX_AGE_S + 1) is None             # old radar: rain unknown
+    r.fetch_fn = lambda now: {"at": now, "obs": {}, "errors": ["MRMS rain: no radar file in the last 10 minutes"]}
+    r.refresh(MRMS_T + 180)
+    assert "MRMS rain" in o.error and outdoor.raining(o.get(MRMS_T + 200)) is False   # last good reading kept until it ages
+
+
+def test_mrms_real_file_decodes():
+    """A real MRMS PrecipRate file (2026-11-30 03:56 UTC), cropped to the 11 x 11 cells around SEAS."""
+    pytest.importorskip("eccodes")
+    c = outdoor.read_mrms(open(FIXTURE, "rb").read())
+    assert (c["cell_lat"], c["cell_lon"]) == pytest.approx((42.365, -71.125)) and c["valid"] == MRMS_T
+    assert len(c["around"]) == 3 and c["center"] == 0.0
+    assert outdoor.parse_mrms(c, MRMS_KEY, MRMS_T + 60)["rain"]["value"] == 0.0
