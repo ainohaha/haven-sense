@@ -61,6 +61,20 @@ Checked by running the PR's tests (10 pass) and four extra probes on its code.
 | `close` | Close the window | A window marked open, and outdoor air is poor, pollution is coming in from outside, or the radar shows rain (unless the room is at the danger level) |
 | `none` | (nothing) | Anything else, any gas alarm, or no outdoor air measured within 2 miles |
 
+## Gas node LED (2026-11-30)
+
+The hub's reply to each gas node now carries `"win"`: 1 for "open a window" (or "for 10 min"), 2 for "close the window", 0 otherwise. The node's RGB LED (R D6, G D3, B D1; a second module can share the pins) shows it only while the room is clear and the hub is reachable; alarms always win (`code/arduino/haven_gas_node/led_state.h`):
+
+| State | LED |
+|---|---|
+| Danger | red |
+| Attention | amber |
+| Clear, open a window | blue |
+| Clear, close the window | purple |
+| Clear, otherwise, or hub not reachable | green (blinks off in fallback) |
+
+Tested on a laptop by `code/arduino/tests/test_led_state.py`; the hub side by `test_gas_node_led_gets_the_window_advice`.
+
 ## Tests
 
 `code/hub/backend/test_window.py`, 37 tests, all passing with the same noise every run.

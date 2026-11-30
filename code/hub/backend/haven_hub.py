@@ -682,7 +682,7 @@ def ingest():
                        posted_room=room, rssi=d.get("rssi"), fw=d.get("fw"), last_seen=now,
                        unassigned=reg is None, removed=bool(reg and reg.get("removed")),
                        metrics=clean_metrics(d.get("metrics") or {}))
-            return jsonify(alarm=0, hush_s=0, vol=SETTINGS["alerts"]["volume"], quiet=False)
+            return jsonify(alarm=0, hush_s=0, vol=SETTINGS["alerts"]["volume"], quiet=False, win=0)
         room = reg["room"]
         dev.pop("unassigned", None)
         dev.pop("removed", None)
@@ -715,7 +715,15 @@ def ingest():
     # Danger always sounds.
     quiet = registry.quiet_now(SETTINGS, now)
     hush_s = max(rs["hush_s"], quiet) if (quiet and rs["alarm"] == 1) else rs["hush_s"]
-    return jsonify(alarm=rs["alarm"], hush_s=hush_s, vol=SETTINGS["alerts"]["volume"], quiet=bool(quiet))
+    return jsonify(alarm=rs["alarm"], hush_s=hush_s, vol=SETTINGS["alerts"]["volume"], quiet=bool(quiet),
+                   win=window_led(room))
+
+
+def window_led(room):
+    """The window advice for a gas node's LED: 1 open a window (blue), 2 close it (purple), 0 neither.
+    The node only shows it while the room is clear, so an alarm colour is never hidden."""
+    a = (WINDOW.room(room) or {}).get("advice")
+    return 1 if a in ("open", "open_brief") else 2 if a == "close" else 0
 
 
 ALERT_SINCE = {}       # room -> when its current Elevated / Danger stretch began

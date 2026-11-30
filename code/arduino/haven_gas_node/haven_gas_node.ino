@@ -3,7 +3,8 @@
 //   CO   : DFRobot SEN0466 (I2C 0x74) on D4/D5
 //   CH4  : DFRobot SEN0565 analog on D0
 //   Amp  : MAX98357 I2S  BCLK D10, LRC D9, DIN D8
-//   LED  : RGB common cathode R D6, G D3, B D1 (or single red LED on D6)
+//   LED  : RGB common cathode R D6, G D3, B D1 (or single red LED on D6). A second module for
+//          more light can share the same four pins. Colours: led_state.h
 //   Cam  : onboard OV camera, grayscale MJPEG at http://<node-ip>:81/stream
 //
 // Gas plume detection (BOS, background-oriented schlieren)
@@ -19,8 +20,10 @@
 //
 // Data flow
 //   Every 2 s the node POSTs readings to the hub. The hub replies with
-//   {"alarm": 0|1|2, "hush_s": N, "vol": 0-100, "quiet": bool} for this room (0 clear, 1 attention, 2 danger;
-//   hush_s > 0 = someone dismissed the alarm: stay quiet that long, LED still on).
+//   {"alarm": 0|1|2, "hush_s": N, "vol": 0-100, "quiet": bool, "win": 0|1|2} for this room (0 clear,
+//   1 attention, 2 danger; hush_s > 0 = someone dismissed the alarm: stay quiet that long, LED still
+//   on; win = the hub's window advice: 1 open a window (LED blue), 2 close it (LED purple), shown
+//   only while the room is clear).
 //   Danger needs both a plume on camera and CO or CH4 at attention or worse; either
 //   alone is attention. Exception: sustained CO (exposure score, see CO_DOSE_*) is
 //   danger on its own. The node applies the same rules locally. Output level =
@@ -47,6 +50,7 @@
 #include "esp_camera.h"
 #include "esp_http_server.h"
 #include "img_converters.h"
+#include "led_state.h"
 #include "DFRobot_MultiGasSensor.h"
 #include "bos_node.h"          // the node's own plume detector (fallback)
 #include "canary_audio.h"      // the alarm sounds (generated)
@@ -148,6 +152,7 @@ volatile bool coSustained = false;
 
 // Alarm state
 volatile int hubLevel = 0;
+volatile int hubWindow = 0;           // window advice from the hub: 0 none, 1 open, 2 close
 volatile int gasLevel = 0;            // CO / CH4 against the local thresholds
 volatile bool plumeLocal = false;     // BOS on the node (fallback only)
 volatile bool localMode = false;      // true while the node detects plumes itself
@@ -212,9 +217,12 @@ void ledPin(int pin, bool on) {
 void setLed(int level, bool blinkOff) {
   bool rgb = (PIN_LED_G >= 0);
   if (rgb) {
-    ledPin(PIN_LED_R, level >= 1);                  // attention: red + green = amber
-    ledPin(PIN_LED_G, level <= 1 && !blinkOff);     // clear: green
-    ledPin(PIN_LED_B, false);
+    // Window colours need the blue leg; without it, never show them (purple would look like red)
+    int win = (PIN_LED_B >= 0) ? (int)hubWindow : 0;
+    LedRGB c = ledColour(level, win, hubAlive() && !localMode, blinkOff);
+    ledPin(PIN_LED_R, c.r);
+    ledPin(PIN_LED_G, c.g);
+    ledPin(PIN_LED_B, c.b);
   } else {
     ledPin(PIN_LED_R, level >= 1);                  // single LED: on for attention or danger
   }
@@ -683,6 +691,14 @@ void postToHub() {
       } else {
         hushUntil = 0;                    // hub cancelled or the hush ran out
       }
+    }
+    int w = resp.indexOf("\"win\"");
+    if (w >= 0) {
+      int colon = resp.indexOf(':', w);
+      int adv = colon >= 0 ? resp.substring(colon + 1).toInt() : 0;
+      hubWindow = (adv == 1 || adv == 2) ? adv : 0;
+    } else {
+      hubWindow = 0;                      // an older hub: no window advice
     }
     int v = resp.indexOf("\"vol\"");
     if (v >= 0) {

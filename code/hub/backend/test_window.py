@@ -509,3 +509,19 @@ def test_wrong_clock_refuses_outdoor_data():
     outdoor.check_clock(None, t)                                            # no Date header: nothing to compare
     got = outdoor.fetch_rain(t, get_text=lambda u: outdoor.check_clock(server, t - 1_723_312))
     assert got["obs"] == {} and "clock is 19.9 days slow" in got["errors"][0]
+
+
+def test_gas_node_led_gets_the_window_advice(tmp_path, monkeypatch):
+    """The hub's reply to a gas node carries "win": 1 open (blue LED), 2 close (purple), 0 neither."""
+    monkeypatch.setenv("HAVEN_SETTINGS", str(tmp_path / "s.json"))
+    monkeypatch.setenv("HAVEN_HISTORY", str(tmp_path / "h.sqlite"))
+    import haven_hub
+    for advice, win in (("open", 1), ("open_brief", 1), ("close", 2), ("keep_closed", 0),
+                        ("check_window", 0), ("none", 0)):
+        monkeypatch.setattr(haven_hub.WINDOW, "room", lambda r, a=advice: {"advice": a})
+        assert haven_hub.window_led("kitchen") == win
+    monkeypatch.setattr(haven_hub.WINDOW, "room", lambda r: None)
+    assert haven_hub.window_led("kitchen") == 0                       # before the first pass
+    c = haven_hub.app.test_client()
+    r = c.post("/api/ingest", json={"device": "node-new", "room": "kitchen", "kind": "gas", "metrics": {}}).get_json()
+    assert r["win"] == 0                                              # a bird not added yet: no advice

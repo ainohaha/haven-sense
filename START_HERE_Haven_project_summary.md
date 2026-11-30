@@ -29,7 +29,7 @@ Both boards are currently set to device `node-kids` / `aqi-kids`, in room `kids_
 
 | What | Path |
 |---|---|
-| Gas node sketch | `~/Documents/Arduino/haven_gas_node/` with `haven_gas_node.ino`, `bos_node.h` and `canary_audio.h` (all three are needed; repo: `code/arduino/haven_gas_node/`) |
+| Gas node sketch | `~/Documents/Arduino/haven_gas_node/` with `haven_gas_node.ino`, `bos_node.h`, `led_state.h` and `canary_audio.h` (all four are needed; `sync_dashboard.command` copies them; repo: `code/arduino/haven_gas_node/`) |
 | AQI unit sketch | `~/Documents/Arduino/haven_aqi_unit/haven_aqi_unit.ino` |
 | Hub backend (Flask) | `~/Documents/haven_hub/backend/haven_hub.py` |
 | Hub BOS detector | `~/Documents/haven_hub/backend/bos.py` |
