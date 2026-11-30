@@ -115,6 +115,8 @@ A test with trimmed copies of these answers was added (`test_live_answer_shapes_
 - Lookup checked on 4 cells where it was raining elsewhere in the US (2.1 to 5.3 mm/h): the same value and cell as eccodes' own nearest-point search, and all read as rain.
 - Not yet seen at SEAS: a rainy day. The first one is worth checking against what people see outside.
 
+**On the Pi (2026-11-30, 05:44 UTC):** after the Pi got internet (USB Wi-Fi, AIC8800 driver) and its clock synchronised, `/api/window` showed every source with no errors: PM2.5 7.8 µg/m³ (NowCast, AQI 43) and NO₂ 11 ppb (AQI 10) from Kenmore Sq, 2.83 km; temperature 7.8 °C and humidity 88 % from D7355, 2.31 km; rain 0 mm/h from the MRMS cell 0.24 km away (file 05:40 UTC). NO₂ was 1.7 h old (AirNow posting delay, inside the 3 h limit). ecCodes on the Pi: the binary library comes in `eccodeslib`; install from PyPI (`--index-url https://pypi.org/simple "eccodes>=2.37" eccodeslib`) without `--force-reinstall`, so the venv keeps the system NumPy that OpenCV (plume detection) was built against.
+
 **Clock check:** every reply from AirNow, PurpleAir, Synoptic and NOAA carries the server's time (HTTP `Date`). If this computer's clock differs by more than 5 minutes, outdoor data and radar are refused with the reason (for example "this computer's clock is 19.9 days slow"). Found on the Pi on 2026-11-30: with no internet it ran about 20 days slow, and would otherwise have read 20-day-old radar as current.
 
 **Checking the radar against reality (first rainy day):**

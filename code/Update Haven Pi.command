@@ -46,7 +46,7 @@ test -f .incoming/dist/index.html
 python3 -c "import ast, sys; [ast.parse(open(f).read(), f) for f in sys.argv[1:]]" .incoming/backend/*.py
 grep -q hush_room .incoming/backend/haven_hub.py && grep -q watch_whole_view .incoming/backend/bos.py && grep -q set_backlight .incoming/backend/registry.py && grep -q "class Store" .incoming/backend/store.py && grep -q AirflowTracker .incoming/backend/airflow.py && grep -q "class Ventilation" .incoming/backend/ventilation.py && grep -q "class WindowAdvisor" .incoming/backend/window_advisor.py && grep -q "def parse_airnow" .incoming/backend/outdoor.py && grep -q "def fetch_rain" .incoming/backend/outdoor.py && grep -q "def detect_opening" .incoming/backend/window_infer.py
 cp .incoming/backend/*.py backend/
-~/haven/bin/python -c "import eccodes" 2>/dev/null || ~/haven/bin/pip install -q "eccodes>=2.37" || echo "    (eccodes not installed: rain stays unknown, so no open-a-window advice)"
+~/haven/bin/python -c "import eccodes; eccodes.codes_get_api_version()" 2>/dev/null || ~/haven/bin/pip install -q --index-url https://pypi.org/simple "eccodes>=2.37" eccodeslib || echo "    (eccodes not installed: rain stays unknown, so no open-a-window advice)"
 rm -rf dist.old && { [ ! -d dist ] || mv dist dist.old; } && mv .incoming/dist dist
 rm -rf .incoming dist.old /tmp/haven_update.tgz
 cat > permissions.sh <<"EOS"
