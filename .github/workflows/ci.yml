@@ -1,9 +1,11 @@
 name: CI
 
-# Runs on every push and pull request: the hub backend tests and the front-end type check and build.
+# The hub backend tests and the front-end type check and build: on pull requests, and on main after a merge.
 on:
   push:
+    branches: [main]
   pull_request:
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.ref }}
