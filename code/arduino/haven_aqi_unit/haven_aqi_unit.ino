@@ -44,11 +44,18 @@ const int PIN_LED2_R = D2;    // second module; -1 if not fitted
 const int PIN_LED2_G = D7;
 const bool LED_COMMON_ANODE = false;
 const uint32_t HUB_TIMEOUT_MS = 15000;   // no answer this long: light blinks green (no hub)
+// Start-up times from the SEN6x datasheet (v1.0, Oct 2026); readings before them are sent as
+// "warming", never as values. NOx is shown as soon as the rest is live (team choice), although
+// Table 4 gives < 6 h until it meets its specification.
+const uint32_t PM_STARTUP_MS  = 30000UL;            // Table 2: 30 s until a stable PM measurement
+const uint32_t VOC_STARTUP_MS = 60UL * 60UL * 1000UL;   // Table 4: VOC Index in spec after < 1 h
+const uint32_t NOX_STARTUP_MS = 6UL * 60UL * 60UL * 1000UL;  // Table 4: < 6 h (only for out-of-range)
 // ----------------------------------------------------
 
 SensirionI2cSen66 sensor;
 bool sensorRunning = false;
 int readFailures = 0;
+uint32_t measStart = 0;      // millis() when continuous measurement last started
 uint32_t lastPost = 0;
 uint32_t lastWifiTry = 0;
 
@@ -136,6 +143,17 @@ static void fmtNum(char* out, size_t n, float v, int decimals) {
   else snprintf(out, n, "%.*f", decimals, v);
 }
 
+// One metric as JSON: "warming" (sensor still starting), null (no value), or the number
+static void fmtMetric(char* out, size_t n, float v, int decimals, bool warming) {
+  if (warming) snprintf(out, n, "\"warming\"");
+  else fmtNum(out, n, v, decimals);
+}
+
+// VOC and NOx indices run 1-500 (datasheet Table 4); anything else has no documented meaning
+static bool indexValid(float v) {
+  return !isnan(v) && v >= 1.0f && v <= 500.0f;
+}
+
 bool startSensor() {
   int16_t err = sensor.deviceReset();
   if (err != NO_ERROR) {
@@ -149,6 +167,7 @@ bool startSensor() {
     return false;
   }
   Serial.println("[SEN6x] measuring");
+  measStart = millis();
   return true;
 }
 
@@ -231,17 +250,24 @@ void loop() {
     co2 = 0xFFFF;
   }
 
+  // Start-up: PM until 30 s; anything still unknown in those 30 s (RH, T, CO2 take a few s) is
+  // warming too. VOC until 1 h. NOx once the rest is live, warming while outside 1-500.
+  uint32_t up = millis() - measStart;
+  bool live = ok && up >= PM_STARTUP_MS;
+  bool starting = ok && !live;
+  float co2f = (co2 == 0xFFFF) ? NAN : (float)co2;
   char sPm1[16], sPm25[16], sPm4[16], sPm10[16], sRh[16], sT[16], sVoc[16], sNox[16], sCo2[16];
-  fmtNum(sPm1, sizeof sPm1, pm1, 1);
-  fmtNum(sPm25, sizeof sPm25, pm25, 1);
-  fmtNum(sPm4, sizeof sPm4, pm4, 1);
-  fmtNum(sPm10, sizeof sPm10, pm10, 1);
-  fmtNum(sRh, sizeof sRh, rh, 1);
-  fmtNum(sT, sizeof sT, temp, 1);
-  fmtNum(sVoc, sizeof sVoc, voc, 0);
-  fmtNum(sNox, sizeof sNox, nox, 0);
-  if (co2 == 0xFFFF) snprintf(sCo2, sizeof sCo2, "null");
-  else snprintf(sCo2, sizeof sCo2, "%u", co2);
+  fmtMetric(sPm1, sizeof sPm1, pm1, 1, starting);
+  fmtMetric(sPm25, sizeof sPm25, pm25, 1, starting);
+  fmtMetric(sPm4, sizeof sPm4, pm4, 1, starting);
+  fmtMetric(sPm10, sizeof sPm10, pm10, 1, starting);
+  fmtMetric(sRh, sizeof sRh, rh, 1, starting && isnan(rh));
+  fmtMetric(sT, sizeof sT, temp, 1, starting && isnan(temp));
+  fmtMetric(sCo2, sizeof sCo2, co2f, 0, starting && isnan(co2f));
+  bool vocWarm = ok && up < VOC_STARTUP_MS;
+  fmtMetric(sVoc, sizeof sVoc, indexValid(voc) ? voc : NAN, 0, vocWarm);
+  bool noxWarm = starting || (live && !indexValid(nox) && up < NOX_STARTUP_MS);
+  fmtMetric(sNox, sizeof sNox, indexValid(nox) ? nox : NAN, 0, noxWarm);
 
   char body[600];
   snprintf(body, sizeof body,
