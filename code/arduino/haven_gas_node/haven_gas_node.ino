@@ -4,7 +4,7 @@
 //   CH4  : DFRobot SEN0565 analog on D0
 //   Amp  : MAX98357 I2S  BCLK D10, LRC D9, DIN D8
 //   LED  : RGB common cathode R D6, G D3, B D1 (or single red LED on D6). A second module for
-//          more light can share the same four pins. Colours: led_state.h
+//          more light: R D2, G D7, B shared on D1 (or all four pins shared). Colours: led_state.h
 //   Cam  : onboard OV camera, grayscale MJPEG at http://<node-ip>:81/stream
 //
 // Gas plume detection (BOS, background-oriented schlieren)
@@ -76,6 +76,11 @@ const int PIN_LED_R  = D6;
 const int PIN_LED_G  = D3;    // set to -1 for a single red LED
 const int PIN_LED_B  = D1;    // set to -1 for a single red LED
 const bool LED_COMMON_ANODE = false;
+// Second RGB module (more light, same colours): the only free pins are D2 and D7, so its blue
+// shares D1 with the first module. Set both to -1 if it is not fitted or shares all four pins.
+// D7 is also PIN_AMP_SD's optional pin: use one or the other.
+const int PIN_LED2_R = D2;
+const int PIN_LED2_G = D7;
 
 // Methane front end: 1.0 for Option B (3.3 V, direct).
 // For Option A (5 V + 100k/150k divider) use 250.0f / 150.0f.
@@ -222,7 +227,9 @@ void setLed(int level, bool blinkOff) {
     LedRGB c = ledColour(level, win, hubAlive() && !localMode, blinkOff);
     ledPin(PIN_LED_R, c.r);
     ledPin(PIN_LED_G, c.g);
-    ledPin(PIN_LED_B, c.b);
+    ledPin(PIN_LED_B, c.b);              // also the second module's blue
+    ledPin(PIN_LED2_R, c.r);
+    ledPin(PIN_LED2_G, c.g);
   } else {
     ledPin(PIN_LED_R, level >= 1);                  // single LED: on for attention or danger
   }
@@ -737,7 +744,7 @@ void setup() {
                 rr == ESP_RST_PANIC    ? " (CRASH)" : "");
 
   // LED
-  for (int p : {PIN_LED_R, PIN_LED_G, PIN_LED_B}) if (p >= 0) pinMode(p, OUTPUT);
+  for (int p : {PIN_LED_R, PIN_LED_G, PIN_LED_B, PIN_LED2_R, PIN_LED2_G}) if (p >= 0) pinMode(p, OUTPUT);
   setLed(0, false);
   ampEnable(false);
 

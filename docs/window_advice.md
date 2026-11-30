@@ -63,7 +63,7 @@ Checked by running the PR's tests (10 pass) and four extra probes on its code.
 
 ## Gas node LED (2026-11-30)
 
-The hub's reply to each gas node now carries `"win"`: 1 for "open a window" (or "for 10 min"), 2 for "close the window", 0 otherwise. The node's RGB LED (R D6, G D3, B D1; a second module can share the pins) shows it only while the room is clear and the hub is reachable; alarms always win (`code/arduino/haven_gas_node/led_state.h`):
+The hub's reply to each gas node now carries `"win"`: 1 for "open a window" (or "for 10 min"), 2 for "close the window", 0 otherwise. The node's RGB LED (R D6, G D3, B D1; a second module for more light on R D2, G D7, blue shared on D1) shows it only while the room is clear and the hub is reachable; alarms always win (`code/arduino/haven_gas_node/led_state.h`):
 
 | State | LED |
 |---|---|
