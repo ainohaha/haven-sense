@@ -420,7 +420,7 @@ def fetch(now=None, key_map=None, get=None):
             errors.append(f"Synoptic: {e}")
     else:
         errors.append("Synoptic: no SYNOPTIC_TOKEN")
-    for key in ("pm25", "pm10", "o3", "no2", "temp", "rh"):
+    for key in ("pm25", "no2", "temp", "rh"):      # ozone and PM10: used if a monitor in range has them, not needed
         if key not in obs:
             errors.append(f"no {key} measured within {RADIUS_MI:g} miles")
     return {"at": now, "obs": obs, "errors": errors}

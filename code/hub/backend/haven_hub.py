@@ -1274,8 +1274,8 @@ def window_api():
 
 @app.post("/api/window/<room_id>")
 def window_set(room_id):
-    """Tell the hub a window is open or closed: {"open": true | false}, or null to go back to
-    guessing from the sensors."""
+    """Tell the hub a window is open or closed: {"open": true | false}, or null to clear the mark
+    (the sensors' guess then only ever gives "check for an open window")."""
     if room_id not in room_names():
         return jsonify(error="unknown room"), 404
     d = request.get_json(force=True, silent=True) or {}
@@ -1284,6 +1284,37 @@ def window_set(room_id):
         return jsonify(error='"open" must be true, false or null'), 400
     WINDOW.set_manual(room_id, is_open, by=d.get("by", "hub screen"))
     return jsonify(room=room_id, open=is_open)
+
+
+def _rain_now():
+    """The radar rain reading at the site, fetched now if the last try is over RAIN_EVERY_S old."""
+    rain, now = WINDOW.outdoor.rain, time.time()
+    if now - rain.last_try >= outdoor.RAIN_EVERY_S:
+        rain.refresh(now)
+    ob = rain.get(now).get("rain")
+    return dict(raining=None if ob is None else ob["value"] > 0, reading=ob, error=rain.error, at=now)
+
+
+@app.get("/api/rain")
+def rain_get():
+    """Radar rain at the site right now (NOAA MRMS; see outdoor.py). "raining" is null when not known."""
+    return jsonify(_rain_now())
+
+
+@app.post("/api/rain/check")
+def rain_check():
+    """Someone says what they see outside, {"raining": true | false, "by": ...}: logged next to the radar
+    reading at that moment (event "rain_check"), to check the radar against reality."""
+    d = request.get_json(force=True, silent=True) or {}
+    seen = d.get("raining")
+    if seen not in (True, False):
+        return jsonify(error='"raining" must be true or false'), 400
+    r = _rain_now()
+    ob = r["reading"] or {}
+    agree = None if r["raining"] is None else r["raining"] == seen
+    emit_event("rain_check", seen=seen, radar=r["raining"], rate=ob.get("value"), file=ob.get("file"),
+               cell=ob.get("id"), agree=agree, by=d.get("by", "hub screen"))
+    return jsonify(seen=seen, agree=agree, **r)
 
 
 @app.post("/api/system/restart")

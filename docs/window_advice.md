@@ -29,7 +29,7 @@ Checked by running the PR's tests (10 pass) and four extra probes on its code.
 
    | Source | What | Key | Notes |
    |---|---|---|---|
-   | EPA AirNow, "Hourly Observations by Monitoring Site" (`/aq/data/`, still supported after the 2026-09-30 retirement of six older endpoints) | PM2.5 (NowCast), PM10, ozone, NO₂ from regulatory monitors in range | `AIRNOW_API_KEY` (free, docs.airnowapi.org) | Likely nearest: MassDEP Boston - Kenmore Square, about 1.8 mi (PM2.5, NO₂; confirmed live, see below) |
+   | EPA AirNow, "Hourly Observations by Monitoring Site" (`/aq/data/`, still supported after the 2026-09-30 retirement of six older endpoints) | PM2.5 (NowCast), PM10, ozone, NO₂ from regulatory monitors in range | `AIRNOW_API_KEY` (free, docs.airnowapi.org) | The only monitor in range: MassDEP Boston - Kenmore Sq, 2.83 km (1.76 mi), PM2.5 and NO₂ (live check below) |
    | PurpleAir API v1 | PM2.5 only, outdoor sensors in range, used only when no AirNow monitor has PM2.5 in range | `PURPLEAIR_API_KEY` (paid points, develop.purpleair.com) | Corrected with EPA's US-wide equation, PM2.5 = 0.524 × PA(cf_1, mean of channels A and B) − 0.0862 × RH + 5.75 (Barkjohn et al. 2021, AMT 14, 4617, Eq. 10); used only when channels A and B differ by < 5 µg/m³ or < 61 % (the paper's rule). The equation was fitted on 24 h averages and EPA's smoke map now uses a newer correction, so PurpleAir values are labelled as corrected sensor data. PurpleAir PM10 is not used (no EPA correction). |
    | Synoptic (MesoWest networks), `stations/latest` | Air temperature and humidity from the nearest station in range | `SYNOPTIC_TOKEN` (generated from a Synoptic API key; 14-day trial, then paid) | Synoptic's range check removes implausible values |
    | NOAA MRMS (Multi-Radar Multi-Sensor), `PrecipRate`, from NOAA's open data on AWS (`noaa-mrms-pds`) | Rain: radar precipitation rate at the surface, mm/h | none | A new national file every 2 min on a 0.01° grid (about 1.1 × 0.8 km here); SEAS's cell centre is 0.24 km from the site. Rain = any rate above 0 in that cell or the 8 around it (about 3.3 × 2.5 km, inside the radius). Units and the codes -1 (missing) and -3 (no radar coverage) from NSSL's MRMS GRIB2 table. Snow counts too. Each file is about 1.3 MB, so it is fetched only while rain could change the advice (a stuffy room or a window marked open), every 2 min. Read with `eccodes` (`pip install eccodes`; ARM64 wheels for Python 3.11 and 3.13 exist). |
@@ -63,7 +63,7 @@ Checked by running the PR's tests (10 pass) and four extra probes on its code.
 
 ## Tests
 
-`code/hub/backend/test_window.py`, 35 tests, all passing with the same noise every run.
+`code/hub/backend/test_window.py`, 36 tests, all passing with the same noise every run.
 
 | Area | Tests |
 |---|---|
@@ -73,7 +73,7 @@ Checked by running the PR's tests (10 pass) and four extra probes on its code.
 | Sources | the NOx index is never compared with NO₂; cooking counts as inside |
 | Safety and input | a gas alarm hides the advice at once; an unknown room gets 404 |
 | Outdoor parsers | AirNow (radius, -999, stale, nearest); PurpleAir (EPA equation, channel check, indoor and far sensors); AirNow takes precedence over PurpleAir; Synoptic (nearest station, stale); missing keys are reported, not guessed; live answer shapes from 2026-11-30 |
-| Radar rain | newest file within 10 min from the bucket listing; rain in a neighbouring cell counts; no coverage or missing at the site, or an old file, is "unknown", not "dry"; download and decoder errors reported; a real MRMS file (2026-11-30 03:56 UTC, cropped to the 11 × 11 cells around SEAS) decodes |
+| Radar rain | newest file within 10 min from the bucket listing; rain in a neighbouring cell counts; no coverage or missing at the site, or an old file, is "unknown", not "dry"; download and decoder errors reported; a real MRMS file (2026-11-30 03:56 UTC, cropped to the 11 × 11 cells around SEAS) decodes; `/api/rain` reuses a reading under 2 min old and `/api/rain/check` logs what people see next to the radar |
 
 ## Live check for SEAS (2026-11-30)
 
@@ -106,8 +106,7 @@ A test with trimmed copies of these answers was added (`test_live_answer_shapes_
 
 ### Still unknown
 
-- PM10: no AirNow monitor within 2 miles reports it (PurpleAir PM10 is not used).
-- Ozone: no AirNow monitor within 2 miles reports it.
+- PM10 and ozone: no AirNow monitor within 2 miles reports them. Not needed for now (team decision, 2026-11-30): they are no longer listed as missing, and are used only if a monitor in range reports them.
 - Rain: no station within 2 miles reports a 1-hour rain total. A search of 5 miles (2026-11-30) found D7355 (daily totals only), MUDM3 (HADS, 3.1 km, running total), F2140 and F9998 (CWOP, 3.4 and 3.8 km), and a Northeastern University gauge (0518W, 4.4 km) that read 542 mm since midnight while every gauge around it read 0, unflagged. **Rain now comes from NOAA radar instead** (see below).
 
 ### Radar rain check (2026-11-30)
@@ -115,6 +114,11 @@ A test with trimmed copies of these answers was added (`test_live_answer_shapes_
 - Live: `fetch_rain()` at 04:11 UTC took 1.2 s; newest file `MRMS_PrecipRate_00.00_20261130-040800` (3 min old); SEAS's cell 42.365, -71.125, 0.24 km away; 0 mm/h in all 9 cells.
 - Lookup checked on 4 cells where it was raining elsewhere in the US (2.1 to 5.3 mm/h): the same value and cell as eccodes' own nearest-point search, and all read as rain.
 - Not yet seen at SEAS: a rainy day. The first one is worth checking against what people see outside.
+
+**Checking the radar against reality (first rainy day):**
+- `GET /api/rain` gives the radar reading for the site now (fetched if the last one is over 2 min old): `raining` (true, false, or null when not known), the rate, the file and the cell.
+- `POST /api/rain/check` with `{"raining": true}` or `{"raining": false}` (what a person sees outside, optionally `"by"`) logs a `rain_check` event next to the radar reading at that moment, with `agree` true or false. It shows in History ("Rain check", or "Rain check: radar disagrees").
+- A few checks across the day (start of rain, steady rain, drizzle, after it stops) show where radar and the ground disagree.
 
 The advice therefore rests on PM2.5 and NO₂ (Kenmore Sq) and temperature and humidity (D7355).
 

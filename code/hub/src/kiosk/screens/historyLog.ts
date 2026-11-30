@@ -194,6 +194,12 @@ export function toRows(events: LogEvent[], rooms: Record<string, string>, device
         row = system(e.text ? `Window advice: ${String(e.text)}` : 'Window advice cleared', join(why || null, roomName))
         break
       }
+      case 'rain_check': {
+        const seen = e.seen ? 'rain seen' : 'no rain seen'
+        const radar = e.radar === true ? `radar ${String(e.rate)} mm/h` : e.radar === false ? 'radar dry' : 'radar unknown'
+        row = action(e.agree === false ? 'Rain check: radar disagrees' : 'Rain check', join(`${seen}, ${radar}`, byText(e.by)))
+        break
+      }
       case 'bird_added':
         row = action('Bird added', join(roomName))
         break

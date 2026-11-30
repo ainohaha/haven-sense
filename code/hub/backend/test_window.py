@@ -353,6 +353,7 @@ def test_missing_keys_are_reported_not_guessed():
     r = outdoor.fetch(T, key_map={}, get=lambda *a, **k: (_ for _ in ()).throw(AssertionError("no calls")))
     assert r["obs"] == {}
     assert any("AIRNOW_API_KEY" in e for e in r["errors"]) and any("SYNOPTIC_TOKEN" in e for e in r["errors"])
+    assert not any("o3" in e or "pm10" in e for e in r["errors"])          # not needed: not reported as missing
 
 
 def test_outdoor_goes_stale():
@@ -465,3 +466,32 @@ def test_mrms_real_file_decodes():
     assert (c["cell_lat"], c["cell_lon"]) == pytest.approx((42.365, -71.125)) and c["valid"] == MRMS_T
     assert len(c["around"]) == 3 and c["center"] == 0.0
     assert outdoor.parse_mrms(c, MRMS_KEY, MRMS_T + 60)["rain"]["value"] == 0.0
+
+
+def test_rain_endpoints_log_what_people_see(tmp_path, monkeypatch):
+    monkeypatch.setenv("HAVEN_SETTINGS", str(tmp_path / "s.json"))
+    monkeypatch.setenv("HAVEN_HISTORY", str(tmp_path / "h.sqlite"))
+    import haven_hub
+    events = []
+    haven_hub.EVENT_LISTENERS.append(events.append)
+    rain = haven_hub.WINDOW.outdoor.rain
+    calls = []
+
+    def fake(now):
+        calls.append(now)
+        return {"at": now, "obs": outdoor.parse_mrms(cell(center=1.6, valid=now - 60), MRMS_KEY, now), "errors": []}
+
+    monkeypatch.setattr(rain, "fetch_fn", fake)
+    monkeypatch.setattr(rain, "last_try", 0.0)
+    c = haven_hub.app.test_client()
+    r = c.get("/api/rain").get_json()
+    assert r["raining"] is True and r["reading"]["value"] == 1.6 and r["reading"]["source"] == "NOAA MRMS"
+    c.get("/api/rain")
+    assert len(calls) == 1                                  # a second ask within 2 minutes reuses the reading
+    r = c.post("/api/rain/check", json={"raining": False, "by": "Aino"}).get_json()
+    assert r["agree"] is False and r["seen"] is False
+    ev = [e for e in events if e.get("kind") == "rain_check"][-1]
+    assert ev["seen"] is False and ev["radar"] is True and ev["rate"] == 1.6 and ev["agree"] is False
+    assert ev["file"].endswith("035600.grib2.gz") and ev["by"] == "Aino"
+    assert c.post("/api/rain/check", json={"raining": "yes"}).status_code == 400
+    haven_hub.EVENT_LISTENERS.remove(events.append)
