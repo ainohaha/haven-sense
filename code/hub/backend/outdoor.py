@@ -31,6 +31,7 @@ to AirNow, PurpleAir and Synoptic with each request (not to AWS: the whole natio
 """
 
 import datetime as dt
+import email.utils
 import gzip
 import json
 import logging
@@ -51,6 +52,7 @@ RADIUS_KM = RADIUS_MI * 1.609344
 REFRESH_S = 15 * 60
 MAX_AGE_S = 3 * 3600        # AirNow posts each hour within about an hour; older readings are not used
 TIMEOUT_S = 20
+CLOCK_MAX_SKEW_S = 5 * 60   # this computer's clock vs the server's: beyond this, outdoor data is refused
 ENV_FILE = os.path.expanduser(os.environ.get("HAVEN_OUTDOOR_ENV", "~/.haven/outdoor.env"))
 USER_AGENT = "HavenHub/2.5 (home air-quality monitor; window advice)"
 
@@ -96,10 +98,33 @@ def keys():
     return {k: v for k, v in out.items() if v}
 
 
+def check_clock(date_header, now=None):
+    """Refuse to go on when this computer's clock disagrees with the server's (its HTTP Date header) by
+    more than CLOCK_MAX_SKEW_S: every "how old is this reading" check depends on the clock. A Pi
+    without internet keeps an old saved time, so this is not hypothetical."""
+    if not date_header:
+        return
+    server = email.utils.parsedate_to_datetime(date_header).timestamp()
+    skew = (now or time.time()) - server
+    if abs(skew) > CLOCK_MAX_SKEW_S:
+        h = abs(skew) / 3600
+        size = f"{h / 24:.1f} days" if h >= 48 else f"{h:.1f} hours" if h >= 1 else f"{abs(skew) / 60:.0f} min"
+        raise ValueError(f"this computer's clock is {size} {'fast' if skew > 0 else 'slow'} "
+                         "(compared with the server); outdoor data not used until it is right")
+
+
+def _open(url, headers, timeout):
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, **(headers or {})})
+    r = urllib.request.urlopen(req, timeout=timeout)
+    try:
+        check_clock(r.headers.get("Date"))
+        return r.read()
+    finally:
+        r.close()
+
+
 def _get_json(url, headers=None):
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json", **(headers or {})})
-    with urllib.request.urlopen(req, timeout=TIMEOUT_S) as r:
-        return json.loads(r.read())
+    return json.loads(_open(url, {"Accept": "application/json", **(headers or {})}, TIMEOUT_S))
 
 
 def distance_km(lat1, lon1, lat2, lon2):
@@ -359,15 +384,11 @@ def parse_mrms(cell, key, now, lat=LAT, lon=LON):
 
 
 def _get_text(url):
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(req, timeout=TIMEOUT_S) as r:
-        return r.read().decode()
+    return _open(url, None, TIMEOUT_S).decode()
 
 
 def _get_bytes(url):
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(req, timeout=60) as r:
-        return r.read()
+    return _open(url, None, 60)
 
 
 def fetch_rain(now=None, get_text=_get_text, get_bytes=_get_bytes, read=read_mrms):

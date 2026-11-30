@@ -495,3 +495,17 @@ def test_rain_endpoints_log_what_people_see(tmp_path, monkeypatch):
     assert ev["file"].endswith("035600.grib2.gz") and ev["by"] == "Aino"
     assert c.post("/api/rain/check", json={"raining": "yes"}).status_code == 400
     haven_hub.EVENT_LISTENERS.remove(events.append)
+
+
+def test_wrong_clock_refuses_outdoor_data():
+    """A Pi with no internet keeps an old time; its "fresh" would then be weeks old."""
+    server = "Mon, 30 Nov 2026 04:33:00 GMT"
+    t = outdoor._utc_epoch("2026-11-30T04:33:00")
+    outdoor.check_clock(server, t + 60)                                     # a minute out: fine
+    with pytest.raises(ValueError, match="19.9 days slow"):
+        outdoor.check_clock(server, t - 1_723_312)                          # the Pi on 2026-11-30
+    with pytest.raises(ValueError, match="2.0 hours fast"):
+        outdoor.check_clock(server, t + 7200)
+    outdoor.check_clock(None, t)                                            # no Date header: nothing to compare
+    got = outdoor.fetch_rain(t, get_text=lambda u: outdoor.check_clock(server, t - 1_723_312))
+    assert got["obs"] == {} and "clock is 19.9 days slow" in got["errors"][0]

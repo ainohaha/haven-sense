@@ -63,7 +63,7 @@ Checked by running the PR's tests (10 pass) and four extra probes on its code.
 
 ## Tests
 
-`code/hub/backend/test_window.py`, 36 tests, all passing with the same noise every run.
+`code/hub/backend/test_window.py`, 37 tests, all passing with the same noise every run.
 
 | Area | Tests |
 |---|---|
@@ -114,6 +114,8 @@ A test with trimmed copies of these answers was added (`test_live_answer_shapes_
 - Live: `fetch_rain()` at 04:11 UTC took 1.2 s; newest file `MRMS_PrecipRate_00.00_20261130-040800` (3 min old); SEAS's cell 42.365, -71.125, 0.24 km away; 0 mm/h in all 9 cells.
 - Lookup checked on 4 cells where it was raining elsewhere in the US (2.1 to 5.3 mm/h): the same value and cell as eccodes' own nearest-point search, and all read as rain.
 - Not yet seen at SEAS: a rainy day. The first one is worth checking against what people see outside.
+
+**Clock check:** every reply from AirNow, PurpleAir, Synoptic and NOAA carries the server's time (HTTP `Date`). If this computer's clock differs by more than 5 minutes, outdoor data and radar are refused with the reason (for example "this computer's clock is 19.9 days slow"). Found on the Pi on 2026-11-30: with no internet it ran about 20 days slow, and would otherwise have read 20-day-old radar as current.
 
 **Checking the radar against reality (first rainy day):**
 - `GET /api/rain` gives the radar reading for the site now (fetched if the last one is over 2 min old): `raining` (true, false, or null when not known), the rate, the file and the cell.
