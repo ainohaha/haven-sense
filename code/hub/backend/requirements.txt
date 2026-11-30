@@ -1,3 +1,5 @@
 flask>=3.0
+# Reads NOAA MRMS radar rain files (GRIB2) for the window advice; ships ARM64 wheels for the Pi
+eccodes>=2.37
 # OpenCV + NumPy come from apt on the Pi (python3-opencv python3-numpy, venv with
 # --system-site-packages). On a laptop: pip install opencv-python-headless numpy

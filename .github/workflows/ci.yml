@@ -1,0 +1,58 @@
+name: CI
+
+# The hub backend tests and the front-end type check and build: on pull requests, and on main after a merge.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    name: Backend tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: code/hub/backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"      # Raspberry Pi OS Bookworm's Python
+          cache: pip
+          cache-dependency-path: code/hub/backend/requirements.txt
+      - name: Install
+        # On the Pi, OpenCV and NumPy come from apt; here they come from pip
+        run: pip install -r requirements.txt opencv-python-headless numpy pytest
+      - name: Window advice
+        run: pytest -q test_window.py
+      - name: Ventilation
+        run: pytest -q test_ventilation.py
+      - name: Airflow and plume detection
+        run: pytest -q test_airflow.py test_bos.py
+
+  frontend:
+    name: Front end (type check and build)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: code/hub
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.34.3            # as in code/hub/.mise.toml
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: code/hub/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm exec tsc --noEmit
+      - run: pnpm build

@@ -215,6 +215,18 @@ Measured only, nothing simulated:
   - Shown under "Air movement" on the Room pages and at `GET /api/airflow`. Needs several hours of history before anything appears.
 - Tests: `test_airflow.py` (directions on synthetic drafts, nothing for people, shadows, lights, a camera bump) and `test_ventilation.py`.
 
+## 4f. Window advice (PR #7, 2026-11-30)
+
+Per-room advice to open, keep closed, check or close a window, from measured data within 2 miles of Harvard SEAS (`docs/window_advice.md`). It needs keys in `~/.haven/outdoor.env` on the Pi:
+
+```
+AIRNOW_API_KEY=...
+PURPLEAIR_API_KEY=...
+SYNOPTIC_TOKEN=...
+```
+
+Without them the advice stays empty, by design. Rain comes from NOAA radar (MRMS, no key) and needs `eccodes` in the hub's venv (`~/haven/bin/pip install eccodes`; the updater does this). Screens: not yet (Jessy).
+
 ## 5. History (short)
 
 - **2026-11-02/03:** first node firmware (camera BOS plume alert, LEDs, speaker chirp) and the first Pi hub.

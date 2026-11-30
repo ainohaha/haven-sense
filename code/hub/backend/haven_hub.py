@@ -51,7 +51,9 @@ from flask import Flask, Response, jsonify, request, send_from_directory
 from bos import BOSDetector
 import registry
 import store
+import outdoor
 import ventilation
+import window_advisor
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
 log = logging.getLogger("haven")
@@ -75,6 +77,7 @@ STORE = store.Store()   # local history (charts, History log); works with no int
 EVENT_LISTENERS.append(STORE.add_event)
 # fresh-air rate per room and room-to-room air movement, from the stored readings (ventilation.py)
 VENT = ventilation.Ventilation(STORE, lambda: list(room_names()))
+
 CLOUD = None            # the cloud link, when ~/.haven/cloud.env exists
 
 
@@ -168,6 +171,30 @@ METRICS = {
 # Values the SEN6x uses to mean "not available yet"
 INVALID_AT_OR_ABOVE = {"pm25": 6553.0, "pm10": 6553.0, "voc": 3276.0, "nox": 3276.0, "co2": 65535, "rh": 327.0}
 PM_SMOOTHING = 0.2      # exponential smoothing on PM2.5 and PM10 (the AQI itself is a 24 h average)
+
+
+def _store_outdoor(reading):
+    """Keep every outdoor observation in the history (room "outdoor"), one row per source, so each
+    piece of window advice can be traced to the measurements behind it."""
+    by_src = {}
+    for key, ob in (reading.get("obs") or {}).items():
+        if isinstance(ob.get("value"), bool):
+            continue
+        src = f"outdoor:{ob.get('source')}:{ob.get('id')}"
+        by_src.setdefault(src, ({}, ob["observed"]))[0][key] = ob["value"]
+    for src, (metrics, observed) in by_src.items():
+        STORE.add_reading(src, "outdoor", metrics, observed)
+
+
+# window advice per room, from outdoor air measured within 2 miles (outdoor.py) and the indoor readings
+WINDOW = window_advisor.WindowAdvisor(
+    STORE, lambda: list(room_names()), lambda: snapshot()[0],
+    outdoor=outdoor.Outdoor(on_reading=_store_outdoor),
+    outdoor_co2_fn=lambda: VENT.result.get("outdoor_co2"),
+    need={"co2": METRICS["co2"]["attention"], "voc": METRICS["voc"]["attention"],
+          "rh": METRICS["rh"]["attention"], "pm25": METRICS["pm25"]["attention"]},
+    danger={"co2": METRICS["co2"]["danger"], "voc": METRICS["voc"]["danger"], "pm25": METRICS["pm25"]["danger"]},
+    emit=lambda kind, **data: emit_event(kind, **data))
 
 # ---------------------------------------------------------------------------
 # Gas plume detection (BOS) on each gas node's camera
@@ -597,6 +624,7 @@ def room_state(room_id, now):
     state["worst_metric"] = worst_metric
     state["co_exposure"] = round(co_exposure, 3)   # 1.0 = sustained-CO GET OUT
     state["ventilation"] = VENT.room(room_id)       # None until there is enough history
+    state["window"] = WINDOW.room(room_id)          # window advice; None before the first pass
     hush = HUSH.get(room_id)
     if hush:
         if now >= hush["until"] or state["alarm"] == 0 or state["alarm"] > hush["level"]:
@@ -1233,6 +1261,62 @@ def airflow_api():
     return jsonify({**VENT.result, "cameras": cams})
 
 
+@app.get("/api/window")
+def window_api():
+    """Window advice for every room (open / open_brief / keep_closed / check_window / close /
+    none, with the reasons), whether a window was marked open, any unconfirmed airflow change,
+    where rising pollution comes from, and the outdoor measurements (with their sources) it was
+    judged against."""
+    if not WINDOW.shown:
+        WINDOW.evaluate()
+    return jsonify(WINDOW.result())
+
+
+@app.post("/api/window/<room_id>")
+def window_set(room_id):
+    """Tell the hub a window is open or closed: {"open": true | false}, or null to clear the mark
+    (the sensors' guess then only ever gives "check for an open window")."""
+    if room_id not in room_names():
+        return jsonify(error="unknown room"), 404
+    d = request.get_json(force=True, silent=True) or {}
+    is_open = d.get("open")
+    if is_open not in (True, False, None):
+        return jsonify(error='"open" must be true, false or null'), 400
+    WINDOW.set_manual(room_id, is_open, by=d.get("by", "hub screen"))
+    return jsonify(room=room_id, open=is_open)
+
+
+def _rain_now():
+    """The radar rain reading at the site, fetched now if the last try is over RAIN_EVERY_S old."""
+    rain, now = WINDOW.outdoor.rain, time.time()
+    if now - rain.last_try >= outdoor.RAIN_EVERY_S:
+        rain.refresh(now)
+    ob = rain.get(now).get("rain")
+    return dict(raining=None if ob is None else ob["value"] > 0, reading=ob, error=rain.error, at=now)
+
+
+@app.get("/api/rain")
+def rain_get():
+    """Radar rain at the site right now (NOAA MRMS; see outdoor.py). "raining" is null when not known."""
+    return jsonify(_rain_now())
+
+
+@app.post("/api/rain/check")
+def rain_check():
+    """Someone says what they see outside, {"raining": true | false, "by": ...}: logged next to the radar
+    reading at that moment (event "rain_check"), to check the radar against reality."""
+    d = request.get_json(force=True, silent=True) or {}
+    seen = d.get("raining")
+    if seen not in (True, False):
+        return jsonify(error='"raining" must be true or false'), 400
+    r = _rain_now()
+    ob = r["reading"] or {}
+    agree = None if r["raining"] is None else r["raining"] == seen
+    emit_event("rain_check", seen=seen, radar=r["raining"], rate=ob.get("value"), file=ob.get("file"),
+               cell=ob.get("id"), agree=agree, by=d.get("by", "hub screen"))
+    return jsonify(seen=seen, agree=agree, **r)
+
+
 @app.post("/api/system/restart")
 def system_restart():
     """Restart the Pi (needs passwordless sudo for reboot, as set up by pi/setup.sh)."""
@@ -1297,5 +1381,6 @@ if __name__ == "__main__":
     import cloud   # Supabase uploader: off unless ~/.haven/cloud.env exists (see code/cloud/README.md)
     CLOUD = cloud.start(snapshot, apply_command, EVENT_LISTENERS)
     VENT.start()
+    WINDOW.start()
     # HAVEN_PORT lets you test on a Mac, where port 5000 belongs to AirPlay Receiver
     app.run(host="0.0.0.0", port=int(os.environ.get("HAVEN_PORT", 5000)), threaded=True)
