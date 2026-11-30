@@ -1,15 +1,21 @@
-"""Reading the window from the indoor sensors: was a window just opened, and is the pollution
-coming in from outside or made inside?  Measured data only; nothing here is simulated.
+"""Reading the window from the indoor sensors: did air change as if a window opened, and is the
+pollution coming in from outside or made inside?  Measured data only; nothing here is simulated.
+
+The opening found here is a sign, not a fact: the screens say "Airflow change: check for an open
+window". Only a person (or later a contact sensor) confirms a window is open.
 
 1. A window opening. Fresh air pushes CO2 down towards outdoor air much faster than it falls
    with the windows shut (a closed room changes its air ~0.2-1 times an hour, an open window
    ~3-20). The same CO2 tracer-gas decay as ventilation.py, over the last few minutes. And the
    room's temperature heads towards the outdoor temperature (from outdoor.py).
 
-2. Where the pollution comes from, after an opening:
-   - from outside: PM2.5, PM10 or combustion fumes (NOx) rise GRADUALLY, towards the dirtier
-     outdoor value, with no jump in chemical fumes (VOC) and no warming;
-   - made inside: a sudden jump, or one that comes with VOC or warmth (cooking, sprays).
+2. Where the pollution comes from:
+   - from outside: ONLY when a window is confirmed open, a measured outdoor value (outdoor.py,
+     within 2 miles) is higher than indoors, and PM2.5 or PM10 rose GRADUALLY since it opened, with
+     no jump in chemical fumes (VOC) and no warming;
+   - made inside: a sudden jump, or one that comes with VOC or warmth (cooking, sprays);
+   - otherwise unknown. The NOx sensor gives a relative index, not NO2, so it is not compared
+     with outdoor NO2.
 
 3. Across rooms: the room with the open window rises first, the others a few minutes later.
    ventilation.lagged_link needs 6 h of overlap, too long here, so this compares the minute
@@ -20,6 +26,7 @@ import math
 
 import numpy as np
 
+import outdoor as outdoor_mod
 from ventilation import minute_series
 
 WINDOW_MIN = 30                 # look at the last 30 minutes
@@ -33,13 +40,13 @@ OUTDOOR_CO2 = 420.0             # used when ventilation.py has no figure yet
 TEMP_GAP_MIN = 5.0              # inside and outside must differ this much (deg C) ...
 TEMP_TOWARD = 0.8               # ... and the room moves this much towards outside in OPEN_SPAN_MIN
 
-# 2. Source. A rise smaller than this is noise.
-RISE_MIN = {"pm25": 5.0, "pm10": 10.0, "nox": 20.0}
+# 2. Source. A rise smaller than this is noise (ug/m3).
+RISE_MIN = {"pm25": 5.0, "pm10": 10.0}
 SPIKE_SHARE = 0.5               # one minute holds more than half the rise = a jump, not drift
 VOC_JUMP = 60.0                 # VOC index points: fumes made inside came with it
 WARM_UP = 1.0                   # deg C warmer since the opening: cooking, not outside air
-OUTDOOR_KEY = {"pm25": "pm25", "pm10": "pm10", "nox": "no2"}
-NO2_DIRTY = 40.0                # ug/m3 outside: NOx rising indoors can be traffic
+OUTDOOR_KEY = {"pm25": "pm25", "pm10": "pm10"}
+UNIT = "µg/m³"
 
 
 def recent(store, room, now, minutes=WINDOW_MIN):
@@ -65,10 +72,19 @@ def detect_opening(s, outdoor, outdoor_co2=None, span=OPEN_SPAN_MIN):
         if np.isfinite(a) and np.isfinite(b) and a - c_out >= OPEN_MIN_EXCESS and b - c_out > 0:
             ach = math.log((a - c_out) / (b - c_out)) / (span / 60.0)
             if ach >= OPEN_ACH:
-                start = int(np.nanargmax(co2[: i + 1])) if np.isfinite(co2[: i + 1]).any() else i - span
+                # the peak just before this fall (not the highest point of the whole stretch: on a
+                # flat, noisy plateau that can be half an hour earlier)
+                lo = max(0, i - span - 5)
+                seg = co2[lo: i + 1]
+                if np.isfinite(seg).any():
+                    top = float(np.nanmax(seg))
+                    near = np.where(np.isfinite(seg) & (seg >= top - max(20.0, 0.03 * (top - c_out))))[0]
+                    start = lo + int(near[-1])      # the last point of the plateau: where the fall began
+                else:
+                    start = i - span
                 found = dict(index=start, how=["co2_fall"], ach=round(ach, 1))
                 break
-    t_out = (outdoor or {}).get("temp")
+    t_out = outdoor_mod.value(outdoor, "temp")
     if t_out is not None:
         for i in range(span, n):
             a, b = temp[i - span], temp[i]
@@ -84,9 +100,10 @@ def detect_opening(s, outdoor, outdoor_co2=None, span=OPEN_SPAN_MIN):
     return found
 
 
-def attribute(s, opened_index, outdoor):
-    """{metric: dict(verdict="outside"|"inside"|"unknown", base, now, rise, why)} for each
-    pollutant that rose since `opened_index` (None = no opening seen: judge from the start)."""
+def attribute(s, opened_index, outdoor, confirmed=False):
+    """{metric: dict(verdict="outside"|"inside"|"unknown", base, now, rise, unit, why)} for each
+    pollutant that rose since `opened_index` (None = judge from the start of the stretch).
+    "outside" needs `confirmed` (a window someone marked open) and a measured outdoor value."""
     i0 = opened_index if opened_index is not None else 0
     out = {}
     voc_rise = _rise(s["voc"], i0)
@@ -101,24 +118,17 @@ def attribute(s, opened_index, outdoor):
         steps = np.diff(a[i0:])
         steps = steps[np.isfinite(steps)]
         spike = bool(steps.size) and float(steps.max()) > SPIKE_SHARE * rise
-        o = (outdoor or {}).get(OUTDOOR_KEY[m])
-        if o is None:
-            toward = None
-        elif m == "nox":
-            toward = o >= NO2_DIRTY
-        else:
-            toward = o > base
+        o = outdoor_mod.value(outdoor, OUTDOOR_KEY[m])
         if spike or (voc_rise or 0) >= VOC_JUMP or (temp_rise or 0) >= WARM_UP:
             verdict = "inside"
             why = "sudden jump" if spike else ("came with chemical fumes" if (voc_rise or 0) >= VOC_JUMP
                                                  else "came with warmth")
-        elif opened_index is not None and toward is not False:
-            verdict, why = "outside", "rose gradually after the window opened"
-        elif toward:
-            verdict, why = "outside", "rising gradually towards the outdoor level"
+        elif confirmed and opened_index is not None and o is not None and o > base:
+            verdict = "outside"
+            why = f"rose gradually after the window was opened; {outdoor_mod.describe(outdoor, OUTDOOR_KEY[m])} outside"
         else:
             verdict, why = "unknown", "no clear source"
-        out[m] = dict(verdict=verdict, base=round(base, 1), now=round(now, 1), rise=round(rise, 1), why=why)
+        out[m] = dict(verdict=verdict, base=round(base, 1), now=round(now, 1), rise=round(rise, 1), unit=UNIT, why=why)
     return out
 
 

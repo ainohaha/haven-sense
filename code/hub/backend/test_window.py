@@ -1,7 +1,8 @@
-"""Window advice (outdoor.py, window_infer.py, window_advisor.py) on synthetic stored readings.
+"""Window advice (outdoor.py, window_infer.py, window_advisor.py) on synthetic stored readings, and
+the three outdoor-data parsers on sample answers.
 
-Each scenario writes 40 minutes of readings (every 10 s) into a temporary history database,
-gives the advisor a fixed outdoor reading, and checks the advice.
+Each advice scenario writes 40 minutes of readings (every 10 s) into a temporary history database,
+gives the advisor a fixed set of outdoor observations, and checks the advice.
 """
 import json
 import random
@@ -13,13 +14,21 @@ import store
 import window_advisor as wa
 
 NOW = 1_800_000_000.0
-CLEAN = dict(pm25=6.0, pm10=12.0, o3=60.0, no2=15.0, us_aqi=25, temp=10.0, rh=60.0, rain_mm=0.0)
 BASE = dict(co2=600.0, temp=21.0, rh=40.0, pm25=5.0, pm10=8.0, nox=1.0, voc=100.0)
+
+
+def ob(value, unit="", source="AirNow (EPA)", site="Boston - Kenmore Sq", km=2.9):
+    return dict(value=value, unit=unit, source=source, method="test", site=site, agency="MassDEP",
+                id="25-025-0002", distance_km=km, observed=NOW - 1800)
+
+
+CLEAN = {"pm25": ob(6.0, "µg/m³"), "no2": ob(15.0, "ppb"), "temp": ob(10.0, "°C", "Synoptic", "Allston", 1.1),
+         "rh": ob(60.0, "%", "Synoptic", "Allston", 1.1), "rain": ob(False, "", "Synoptic", "Allston", 1.1)}
 
 
 def fill(st, room, fn, minutes=40):
     """fn(minute) -> metric overrides; minute 0 is `minutes` ago, `minutes` is now."""
-    random.seed(hash(room) & 0xFFFF)
+    random.seed(sum(map(ord, room)))      # the same noise every run
     rows, t = [], NOW - minutes * 60
     while t <= NOW:
         m = (t - (NOW - minutes * 60)) / 60
@@ -32,16 +41,31 @@ def fill(st, room, fn, minutes=40):
         st.db.commit()
 
 
-def advisor(st, rooms, out=CLEAN, state=None):
+class Log:
+    def __init__(self):
+        self.events = []
+
+    def __call__(self, kind, **data):
+        self.events.append((kind, data))
+
+
+def advisor(st, rooms, obs=CLEAN, state=None, log=None):
     o = outdoor.Outdoor(fetch_fn=lambda now: None)
-    o.latest = None if out is None else {**out, "at": NOW}
-    return wa.WindowAdvisor(st, lambda: rooms, lambda: state or {"rooms": []}, outdoor=o)
+    o.latest = None if obs is None else {"at": NOW, "obs": dict(obs), "errors": []}
+    return wa.WindowAdvisor(st, lambda: rooms, lambda: state or {"rooms": []}, outdoor=o, emit=log)
 
 
-def run(adv, holds=True):
-    """Two passes HOLD_S apart (the advice must hold 10 minutes before it shows)."""
-    adv.evaluate(NOW - (wa.HOLD_S if holds else 0))
+def run(adv, hold=wa.HOLD_S):
+    """Two passes `hold` apart (advice must hold before it shows)."""
+    adv.evaluate(NOW - hold)
     return adv.evaluate(NOW)["rooms"]
+
+
+def opening(m, at=15):
+    """A window opening at minute `at`: CO2 drops fast."""
+    if m < at:
+        return dict(co2=1400.0)
+    return dict(co2=420 + 980 * 0.35 ** ((m - at) / 3))
 
 
 @pytest.fixture
@@ -49,112 +73,239 @@ def st(tmp_path):
     return store.Store(str(tmp_path / "h.sqlite"))
 
 
+# ---------------------------------------------------------------- advice
 def test_stuffy_inside_clean_outside_says_open(st):
     fill(st, "bedroom", lambda m: dict(co2=1300.0))
-    adv = advisor(st, ["bedroom"])
+    log = Log()
+    adv = advisor(st, ["bedroom"], log=log)
     first = adv.evaluate(NOW - wa.HOLD_S)["rooms"]["bedroom"]
-    assert first["advice"] == "none" and first["pending"] == "open"   # waits out the 10-minute hold
+    assert first["advice"] == "none" and first["pending"] == "open"
     r = adv.evaluate(NOW)["rooms"]["bedroom"]
-    assert r["advice"] == "open"
+    assert r["advice"] == "open" and r["text"] == "Open a window"
     assert any("stuffy" in x for x in r["reasons"])
+    assert any("Kenmore" in x and "km" in x for x in r["reasons"])          # where the outdoor value is from
+    kinds = [k for k, _ in log.events]
+    assert kinds == ["window_advice"] and log.events[0][1]["outdoor"]["pm25"]["site"] == "Boston - Kenmore Sq"
 
 
 def test_cold_outside_says_open_briefly(st):
     fill(st, "bedroom", lambda m: dict(co2=1300.0))
-    r = run(advisor(st, ["bedroom"], out={**CLEAN, "temp": -3.0}))["bedroom"]
-    assert r["advice"] == "open_brief"
+    r = run(advisor(st, ["bedroom"], obs={**CLEAN, "temp": ob(-3.0, "°C", "Synoptic", "Allston", 1.1)}))["bedroom"]
+    assert r["advice"] == "open_brief" and r["text"] == "Open a window for 10 min"
 
 
-def test_bad_outdoor_air_says_keep_closed(st):
+def test_poor_outdoor_air_says_keep_closed(st):
     fill(st, "bedroom", lambda m: dict(co2=1300.0))
-    r = run(advisor(st, ["bedroom"], out={**CLEAN, "o3": 160.0}))["bedroom"]
+    r = run(advisor(st, ["bedroom"], obs={**CLEAN, "o3": ob(82.0, "ppb")}))["bedroom"]
     assert r["advice"] == "keep_closed"
-    assert any("ozone" in x for x in r["reasons"])
+    assert any("ozone" in x and "ppb" in x for x in r["reasons"])
 
 
-def test_outdoor_unknown_never_says_open(st):
+def test_no_outdoor_measurement_never_says_open(st):
     fill(st, "bedroom", lambda m: dict(co2=1300.0))
-    r = run(advisor(st, ["bedroom"], out=None))["bedroom"]
+    r = run(advisor(st, ["bedroom"], obs=None))["bedroom"]
+    assert r["advice"] == "none" and "not measured" in r["reasons"][0]
+
+
+def test_weather_only_is_not_enough_to_open(st):
+    fill(st, "bedroom", lambda m: dict(co2=1300.0))
+    weather = {k: v for k, v in CLEAN.items() if k in ("temp", "rh", "rain")}
+    r = run(advisor(st, ["bedroom"], obs=weather))["bedroom"]
     assert r["advice"] == "none"
 
 
-def test_window_opened_smoke_coming_in_says_close(st):
-    smoky = {**CLEAN, "pm25": 60.0, "temp": 2.0}
+def test_raining_no_open(st):
+    fill(st, "bedroom", lambda m: dict(co2=1300.0))
+    r = run(advisor(st, ["bedroom"], obs={**CLEAN, "rain": ob(True, "", "Synoptic", "Allston", 1.1)}))["bedroom"]
+    assert r["advice"] == "none" and r["reasons"] == ["raining outside"]
 
-    def living(m):     # window opens at minute 15: CO2 drops fast, room cools, PM2.5 drifts up
+
+def test_airflow_change_only_asks_to_check(st):
+    fill(st, "living", lambda m: opening(m, at=28))      # 12 minutes ago
+    r = run(advisor(st, ["living"]), hold=wa.SHORT_HOLD_S)["living"]
+    assert r["advice"] == "check_window"
+    assert r["text"] == "Airflow change: check for an open window"
+    assert r["window"]["open"] is False and r["possible_opening"]["confirmed"] is False
+
+
+def test_heating_setback_never_says_close(st):
+    fill(st, "bedroom", lambda m: dict(temp=21 - min(1.5, 0.1 * max(0, m - 20))))
+    r = run(advisor(st, ["bedroom"], obs={**CLEAN, "temp": ob(0.0, "°C", "Synoptic", "Allston", 1.1)}))["bedroom"]
+    assert r["advice"] in ("none", "check_window") and r["window"]["open"] is False
+
+
+def test_manual_mark_shows_at_once(st):
+    fill(st, "bedroom", lambda m: {})
+    adv = advisor(st, ["bedroom"])
+    adv.evaluate(NOW)
+    adv.set_manual("bedroom", True, by="test", now=NOW + 5)
+    assert adv.result(NOW + 5)["rooms"]["bedroom"]["window"] == {"open": True, "source": "manual", "since": NOW + 5}
+    assert adv.room("bedroom")["window_open"] is True
+    adv.set_manual("bedroom", None, by="test", now=NOW + 9)
+    assert adv.result(NOW + 9)["rooms"]["bedroom"]["window"]["source"] is None
+
+
+def test_guessed_opening_with_pollution_rising_never_claims_outside(st):
+    def living(m):
+        d = opening(m)
+        if m >= 15:
+            d["pm25"] = 5 + min(25.0, 1.2 * (m - 15))
+        return d
+
+    fill(st, "living", living)
+    r = run(advisor(st, ["living"], obs={**CLEAN, "pm25": ob(60.0, "µg/m³")}), hold=wa.SHORT_HOLD_S)["living"]
+    assert r["advice"] != "close"
+    assert all(d["verdict"] != "outside" for d in r["sources"].values())
+
+
+def test_marked_open_and_smoke_coming_in_says_close(st):
+    def living(m):
         if m < 15:
-            return dict(co2=1400.0)
-        k = m - 15
-        return dict(co2=420 + 980 * 0.35 ** (k / 3), temp=21 - min(3.0, 0.3 * k), pm25=5 + min(25.0, 1.2 * k))
+            return {}
+        return dict(pm25=5 + min(25.0, 1.2 * (m - 15)))
 
     def bedroom(m):    # the same smoke arrives 6 minutes later
-        k = max(0.0, m - 21)
-        return dict(pm25=5 + min(20.0, 1.0 * k))
+        return dict(pm25=5 + min(20.0, 1.0 * max(0.0, m - 21)))
 
     fill(st, "living", living)
     fill(st, "bedroom", bedroom)
-    adv = advisor(st, ["living", "bedroom"], out=smoky)
-    r = run(adv)["living"]
-    assert r["window"]["open"] and "co2_fall" in r["window"]["how"]
+    log = Log()
+    adv = advisor(st, ["living", "bedroom"], obs={**CLEAN, "pm25": ob(60.0, "µg/m³")}, log=log)
+    adv.set_manual("living", True, by="phone", now=NOW - 25 * 60)
+    r = run(adv, hold=wa.SHORT_HOLD_S)["living"]
+    assert r["window"] == {"open": True, "source": "manual", "since": NOW - 25 * 60}
     assert r["sources"]["pm25"]["verdict"] == "outside"
     assert r["advice"] == "close"
-    assert any("coming in from outside" in x for x in r["reasons"])
+    assert any("coming in from outside" in x and "µg/m³" in x for x in r["reasons"])
     assert any("bedroom" in x for x in r["reasons"])
+    assert log.events[0] == ("window", {"room": "living", "open": True, "by": "phone"})
+
+
+def test_marked_open_outdoor_poor_says_close(st):
+    fill(st, "bedroom", lambda m: {})
+    adv = advisor(st, ["bedroom"], obs={**CLEAN, "pm25": ob(48.0, "µg/m³")})
+    adv.set_manual("bedroom", True, now=NOW - 20 * 60)
+    r = run(adv, hold=wa.SHORT_HOLD_S)["bedroom"]
+    assert r["advice"] == "close" and any("fine particles high outside" in x for x in r["reasons"])
+
+
+def test_marked_open_outdoor_unknown_never_claims_outside(st):
+    def living(m):
+        return {} if m < 15 else dict(pm25=5 + min(25.0, 1.2 * (m - 15)))
+
+    fill(st, "living", living)
+    adv = advisor(st, ["living"], obs=None)
+    adv.set_manual("living", True, now=NOW - 25 * 60)
+    r = run(adv, hold=wa.SHORT_HOLD_S)["living"]
+    assert r["advice"] == "none"
+    assert all(d["verdict"] != "outside" for d in r["sources"].values())
+
+
+def test_nox_index_is_never_compared_with_outdoor_no2(st):
+    fill(st, "living", lambda m: {} if m < 15 else dict(nox=1 + min(40.0, 1.5 * (m - 15))))
+    adv = advisor(st, ["living"], obs={**CLEAN, "no2": ob(120.0, "ppb")})
+    adv.set_manual("living", True, now=NOW - 25 * 60)
+    r = run(adv, hold=wa.SHORT_HOLD_S)["living"]
+    assert "nox" not in r["sources"]
+    assert not any("coming in" in x for x in r["reasons"])
 
 
 def test_cooking_is_inside_not_outside(st):
-    def kitchen(m):    # sudden smoke with fumes and warmth at minute 30, windows shut
-        if m < 30:
-            return {}
-        return dict(pm25=80.0, voc=260.0, temp=22.5)
-
-    fill(st, "kitchen", kitchen)
+    fill(st, "kitchen", lambda m: {} if m < 30 else dict(pm25=80.0, voc=260.0, temp=22.5))
     r = run(advisor(st, ["kitchen"]))["kitchen"]
-    assert not r["window"]["open"]
     assert r["sources"]["pm25"]["verdict"] == "inside"
-    # smoke made inside, clean air outside: "open" is coming (it started 10 min ago: still on hold)
-    assert r["pending"] == "open"
+    assert r["pending"] == "open"          # smoke made inside, clean air outside: open is on its way
 
 
 def test_gas_alarm_hides_advice_at_once(st):
     fill(st, "bedroom", lambda m: dict(co2=1300.0))
-    state = {"rooms": [{"id": "kitchen", "alarm": 1, "worst_metric": "ch4_lel"}]}
     adv = advisor(st, ["bedroom"])
     run(adv)
     assert adv.shown["bedroom"]["advice"] == "open"
-    adv.state_fn = lambda: state
-    r = adv.evaluate(NOW + 60)["rooms"]["bedroom"]     # no 10-minute wait
+    adv.state_fn = lambda: {"rooms": [{"id": "kitchen", "alarm": 1, "worst_metric": "ch4_lel"}]}
+    r = adv.evaluate(NOW + 60)["rooms"]["bedroom"]
     assert r["advice"] == "none" and "gas alarm" in r["reasons"][0]
 
 
-def test_manual_window_flag(st):
-    fill(st, "bedroom", lambda m: dict(co2=1300.0))
-    adv = advisor(st, ["bedroom"])
-    adv.set_manual("bedroom", True, now=NOW - 700)
-    r = run(adv)["bedroom"]
-    assert r["window"]["open"] and r["window"]["source"] == "manual"
-    assert r["advice"] == "none"          # already open, nothing coming in
+def test_unknown_room_is_refused(tmp_path, monkeypatch):
+    monkeypatch.setenv("HAVEN_SETTINGS", str(tmp_path / "s.json"))
+    monkeypatch.setenv("HAVEN_HISTORY", str(tmp_path / "h.sqlite"))
+    import haven_hub
+    c = haven_hub.app.test_client()
+    assert c.post("/api/window/not_a_room", json={"open": True}).status_code == 404
+    assert c.post("/api/window/kitchen", json={"open": "yes"}).status_code == 400
 
 
-def test_open_meteo_parse():
-    aq = {"current": {"time": "2026-11-29T14:00", "interval": 3600, "pm2_5": 7.4, "pm10": 11.0,
-                      "ozone": 52.0, "nitrogen_dioxide": 18.5, "us_aqi": 31}}
-    wx = {"current": {"time": "2026-11-29T14:00", "temperature_2m": 4.2, "relative_humidity_2m": 71,
-                      "precipitation": 0.0}}
-    o = outdoor.parse(aq, wx, NOW)
-    assert o["pm25"] == 7.4 and o["o3"] == 52.0 and o["no2"] == 18.5 and o["temp"] == 4.2 and o["rh"] == 71
-    assert outdoor.bad_reasons(o) == []
-    assert outdoor.parse({}, None, NOW)["pm25"] is None
+# ---------------------------------------------------------------- outdoor sources
+def airnow_rec(param, value, lat, lon, hour="2027-01-15T07:00", site="Boston - Kenmore Sq", unit="UG/M3"):
+    return {"Latitude": lat, "Longitude": lon, "UTC": hour, "Parameter": param, "Unit": unit, "Value": value,
+            "RawConcentration": value, "AQI": 30, "Category": 1, "SiteName": site,
+            "AgencyName": "Massachusetts DEP", "FullAQSCode": "250250002", "IntlAQSCode": "840250250002"}
 
 
-def test_outdoor_goes_stale_when_offline():
+T = outdoor._utc_epoch("2027-01-15T08:10")
+
+
+def test_airnow_radius_nearest_and_no_data():
+    recs = [airnow_rec("PM2.5", 7.0, 42.3489, -71.0972),                                  # Kenmore, ~2.9 km
+            airnow_rec("PM2.5", 5.0, 42.3295, -71.0826, site="Roxbury"),                 # ~5 km: out of range
+            airnow_rec("NO2", -999, 42.3489, -71.0972, unit="PPB"),                     # no data
+            airnow_rec("PM2.5", 9.0, 42.3489, -71.0972, hour="2027-01-15T03:00")]       # too old
+    obs = outdoor.parse_airnow(recs, T)
+    assert set(obs) == {"pm25"}
+    assert obs["pm25"]["value"] == 7.0 and obs["pm25"]["site"] == "Boston - Kenmore Sq"
+    assert obs["pm25"]["distance_km"] < outdoor.RADIUS_KM and obs["pm25"]["method"] == "NowCast"
+
+
+def test_purpleair_epa_correction_and_channel_check():
+    js = {"fields": ["sensor_index"] + list(outdoor.PA_FIELDS),
+          "data": [
+              [1, "Allston A", 42.3640, -71.1280, 0, T - 300, 50, 10.0, 11.0],    # good, ~0.2 km
+              [2, "Bad channels", 42.3635, -71.1270, 0, T - 300, 50, 10.0, 40.0], # A/B disagree
+              [3, "Indoor", 42.3632, -71.1264, 1, T - 300, 50, 10.0, 10.0],       # inside
+              [4, "Far", 42.4000, -71.2000, 0, T - 300, 50, 10.0, 10.0]]}         # out of range
+    obs = outdoor.parse_purpleair(js, T)
+    expect = round(0.524 * 10.5 - 0.0862 * 50 + 5.75, 1)
+    assert obs["pm25"]["value"] == expect and obs["pm25"]["id"] == "purpleair:1"
+    assert outdoor.epa_correct(10.0, 40.0, 50) is None
+
+
+def test_airnow_pm25_takes_precedence_over_purpleair():
     calls = []
 
-    def boom(now):
-        calls.append(now)
-        raise OSError("no internet")
+    def get(url, headers=None):
+        calls.append(url)
+        if "airnowapi" in url:
+            return [airnow_rec("PM2.5", 7.0, 42.3489, -71.0972)]
+        if "synopticdata" in url:
+            return {"STATION": []}
+        raise AssertionError("PurpleAir should not be asked when AirNow has PM2.5 in range")
 
-    o = outdoor.Outdoor(fetch_fn=boom)
-    o.latest = {**CLEAN, "at": NOW - outdoor.STALE_S - 1}
-    o.refresh(NOW)
-    assert calls and o.error and o.get(NOW) is None
+    r = outdoor.fetch(T, key_map={"AIRNOW_API_KEY": "a", "PURPLEAIR_API_KEY": "p", "SYNOPTIC_TOKEN": "s"}, get=get)
+    assert r["obs"]["pm25"]["source"] == "AirNow (EPA)"
+    assert not any("purpleair" in u for u in calls)
+
+
+def test_synoptic_nearest_station_and_stale():
+    js = {"STATION": [
+        {"STID": "FAR", "NAME": "Far", "LATITUDE": "42.40", "LONGITUDE": "-71.20",
+         "OBSERVATIONS": {"air_temp_value_1": {"value": 1.0, "date_time": "2027-01-15T08:00:00Z"}}},
+        {"STID": "E1234", "NAME": "Allston CWOP", "LATITUDE": "42.3600", "LONGITUDE": "-71.1300", "MNET_ID": "65",
+         "OBSERVATIONS": {"air_temp_value_1": {"value": 3.2, "date_time": "2027-01-15T08:00:00Z"},
+                          "relative_humidity_value_1": {"value": 70.0, "date_time": "2027-01-15T08:00:00Z"},
+                          "precip_accum_one_hour_value_1": {"value": 0.0, "date_time": "2027-01-15T03:00:00Z"}}}]}
+    obs = outdoor.parse_synoptic(js, T)
+    assert obs["temp"]["value"] == 3.2 and obs["temp"]["id"] == "E1234" and obs["rh"]["value"] == 70.0
+    assert "rain" not in obs                                       # 5 h old: not used
+
+
+def test_missing_keys_are_reported_not_guessed():
+    r = outdoor.fetch(T, key_map={}, get=lambda *a, **k: (_ for _ in ()).throw(AssertionError("no calls")))
+    assert r["obs"] == {}
+    assert any("AIRNOW_API_KEY" in e for e in r["errors"]) and any("SYNOPTIC_TOKEN" in e for e in r["errors"])
+
+
+def test_outdoor_goes_stale():
+    o = outdoor.Outdoor(fetch_fn=lambda now: None)
+    o.latest = {"at": NOW, "obs": {"pm25": dict(ob(6.0), observed=NOW - outdoor.MAX_AGE_S - 1)}, "errors": []}
+    assert o.get(NOW) is None

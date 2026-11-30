@@ -186,6 +186,14 @@ export function toRows(events: LogEvent[], rooms: Record<string, string>, device
         row = action('Settings changed', s.join(', '))
         break
       }
+      case 'window':
+        row = action(e.open === true ? 'Window marked open' : e.open === false ? 'Window marked closed' : 'Window mark cleared', join(byText(e.by), roomName))
+        break
+      case 'window_advice': {
+        const why = Array.isArray(e.reasons) ? (e.reasons as string[])[0] ?? '' : ''
+        row = system(e.text ? `Window advice: ${String(e.text)}` : 'Window advice cleared', join(why || null, roomName))
+        break
+      }
       case 'bird_added':
         row = action('Bird added', join(roomName))
         break

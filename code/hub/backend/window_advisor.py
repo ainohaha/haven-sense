@@ -1,28 +1,32 @@
-"""Window advice per room: open a window, keep them closed, or close it, with the reasons.
+"""Window advice per room, from measured data only, with the reasons and an audit trail.
 
-Combines the outdoor air (outdoor.py) with what the indoor sensors show (window_infer.py):
+Combines the outdoor air measured within 2 miles (outdoor.py) with the indoor sensors
+(window_infer.py):
 
-  | Condition                                              | Advice       |
-  |--------------------------------------------------------|--------------|
-  | Indoor stuffy, fumy, humid or smoky, outdoor cleaner   | open         |
-  | Outdoor bad (high PM, ozone, NO2, smoke)               | keep_closed  |
-  | Window open and pollution is coming in from outside    | close        |
-  | Anything else                                          | none         |
+  | Advice       | Message                                   | When                                         |
+  |--------------|-------------------------------------------|----------------------------------------------|
+  | open         | Open a window                             | indoor stuffy/fumes/humid/smoky, outdoor air |
+  |              |                                           | measured and cleaner, not raining            |
+  | open_brief   | Open a window for 10 min                  | same, below 5 C or above 32 C outside        |
+  | keep_closed  | Keep windows closed                       | indoor needs air, outdoor air measured poor  |
+  | check_window | Airflow change: check for an open window  | the sensors show air changing as if a window |
+  |              |                                           | opened (not confirmed)                       |
+  | close        | Close the window                          | a window someone marked open, and outdoor    |
+  |              |                                           | air is poor or pollution is coming in        |
+  | none         |                                           | anything else, a gas alarm, or no outdoor air|
 
-- A new conclusion must hold for HOLD_S (10 min) before the advice changes, so it doesn't
-  flip back and forth.
-- During any gas alarm (CO, methane or a plume, in any room) the advice steps aside at once.
-- Outdoor air unknown (no internet): never "open"; "close" can still come from the indoor data.
-- Whether a window is open is a guess from the sensors (window_infer.detect_opening). Someone
-  can also say so (POST /api/window/<room>), which a window contact sensor could do later.
+- A window counts as open only when someone says so (POST /api/window/<room>; a contact sensor
+  could later). The sensors' guess only ever gives "check for an open window".
+- A new conclusion must hold HOLD_S (10 min) before the advice changes; "close" and
+  "check_window" need SHORT_HOLD_S (2 min). During any gas alarm the advice steps aside at once.
+- Every change of advice is logged (event "window_advice", with the reasons and where each
+  outdoor value came from); every "open"/"closed" from a person is logged (event "window").
 """
 
 import logging
 import math
 import threading
 import time
-
-import numpy as np
 
 import outdoor as outdoor_mod
 import window_infer as wi
@@ -31,19 +35,22 @@ log = logging.getLogger("window")
 
 REFRESH_S = 60
 HOLD_S = 10 * 60
-OPEN_GUESS_MAX_S = 2 * 3600     # a guessed opening is forgotten after this
-CLOSE_TEMP_BACK = 0.5           # deg C back away from outdoor since the open extreme = closed again
+SHORT_HOLD_S = 2 * 60
+SHORT = ("close", "check_window")
+CHECK_MAX_S = 30 * 60           # "check for an open window" is shown for at most this long per sign
 MANUAL_MAX_S = 6 * 3600         # "I opened / closed it" holds this long
 
-# Indoor needs. Keep in sync with the "attention" (Elevated) levels of METRICS in haven_hub.py.
-NEED = {"co2": 1000.0, "voc": 250.0, "rh": 60.0, "pm25": 35.0}
-NEED_TEXT = {"co2": "stuffy (CO2 {v:.0f} ppm)", "voc": "chemical fumes (VOC index {v:.0f})",
-             "rh": "humid ({v:.0f} %)", "pm25": "smoky (PM2.5 {v:.0f} ug/m3)"}
+# Indoor needs: the Elevated levels of the hub's METRICS (passed in by haven_hub; these are only
+# the fallback for tests and must match docs/air_quality_thresholds.md)
+NEED_DEFAULT = {"co2": 1000.0, "voc": 250.0, "rh": 60.0, "pm25": 35.0}
+NEED_TEXT = {"co2": "stuffy (CO₂ {v:.0f} ppm)", "voc": "chemical fumes (VOC index {v:.0f})",
+             "rh": "humid ({v:.0f} %)", "pm25": "smoky (PM2.5 {v:.0f} µg/m³)"}
 GAS_METRICS = ("co", "ch4_lel", "plume")
 TEXT = {
     "open": "Open a window",
-    "open_brief": "Open a window for about 10 minutes",
-    "keep_closed": "Keep the windows closed",
+    "open_brief": "Open a window for 10 min",
+    "keep_closed": "Keep windows closed",
+    "check_window": "Airflow change: check for an open window",
     "close": "Close the window",
     "none": "",
 }
@@ -62,125 +69,119 @@ def gas_alarm(state):
     return False
 
 
-def indoor_needs(s, out, sources):
+def indoor_needs(s, out, sources, need):
     """[(metric, value)] that call for fresh air in this room right now."""
     needs = []
-    for m, lim in NEED.items():
+    for m, lim in need.items():
         v = wi._med(s[m][-5:])
         if v is None or v < lim:
             continue
         if m == "rh":
-            t = wi._med(s["temp"][-5:])
-            if not out or None in (t, out.get("temp"), out.get("rh")):
-                continue
-            if abs_humidity(out["temp"], out["rh"]) >= abs_humidity(t, v):
-                continue                    # outdoor air is no drier: opening won't help
+            t, t_out, rh_out = wi._med(s["temp"][-5:]), outdoor_mod.value(out, "temp"), outdoor_mod.value(out, "rh")
+            if None in (t, t_out, rh_out) or abs_humidity(t_out, rh_out) >= abs_humidity(t, v):
+                continue                    # outdoor air not measured, or no drier: opening won't help
         if m == "pm25" and sources.get("pm25", {}).get("verdict") == "outside":
-            continue                        # the smoke is from outside: fresh air won't help
+            continue
         needs.append((m, v))
     return needs
 
 
-def decide(s, out, window, sources, spread_info=None):
-    """The advice for one room right now (before the 10-minute hold): (advice, [reasons])."""
-    reasons = []
-    outside = {m: d for m, d in sources.items() if d["verdict"] == "outside"}
-    if window and outside:
-        for m, d in outside.items():
-            name = outdoor_mod.LABEL.get(wi.OUTDOOR_KEY[m], m)
-            reasons.append(f"{name} coming in from outside ({d['base']:g} -> {d['now']:g} since it opened)")
-        if spread_info:
-            reasons.append(spread_info)
-        return "close", reasons
-    needs = indoor_needs(s, out, sources)
-    if not needs or window:
+def decide(s, out, confirmed_open, possible, sources, need, spread_info=None):
+    """The advice for one room right now (before the hold): (advice, [reasons])."""
+    if confirmed_open:
+        reasons = []
+        for k, v, _ in outdoor_mod.bad_reasons(out):
+            reasons.append(f"{outdoor_mod.LABEL[k]} high outside: {outdoor_mod.describe(out, k)}")
+        for m, d in sources.items():
+            if d["verdict"] == "outside":
+                reasons.append(f"{outdoor_mod.LABEL[m]} coming in from outside ({d['base']:g} to {d['now']:g} {d['unit']}; {d['why']})")
+        if reasons:
+            if spread_info:
+                reasons.append(spread_info)
+            return "close", reasons
         return "none", []
-    if out is None:
-        return "none", ["outdoor air unknown"]
-    bad = outdoor_mod.bad_reasons(out)
-    if bad:
-        for k, v, _ in bad:
-            reasons.append(f"{outdoor_mod.LABEL[k]} high outside ({v:.0f} ug/m3)")
-        reasons.append("use a fan or air purifier instead")
-        return "keep_closed", reasons
-    pm_in = wi._med(s["pm25"][-5:])
-    if out.get("pm25") is not None and pm_in is not None and any(m == "pm25" for m, _ in needs) \
-            and out["pm25"] >= pm_in:
-        return "keep_closed", [f"fine particles are no lower outside ({out['pm25']:.0f} ug/m3)"]
-    reasons = [NEED_TEXT[m].format(v=v) for m, v in needs] + ["the air outside is clean"]
-    t = out.get("temp")
-    brief = t is not None and (t < outdoor_mod.BRIEF_BELOW_C or t > outdoor_mod.BRIEF_ABOVE_C)
-    if brief:
-        reasons.append(f"it's {t:.0f} C outside")
-    if (out.get("rain_mm") or 0) > 0:
-        reasons.append("it's raining: keep the rain out")
-    return ("open_brief" if brief else "open"), reasons
+    needs = indoor_needs(s, out, sources, need)
+    if needs and out is not None and outdoor_mod.has_air(out):
+        bad = outdoor_mod.bad_reasons(out)
+        if bad:
+            return "keep_closed", [f"{outdoor_mod.LABEL[k]} high outside: {outdoor_mod.describe(out, k)}" for k, _, _ in bad] \
+                + ["use a fan or air purifier instead"]
+        pm_in, pm_out = wi._med(s["pm25"][-5:]), outdoor_mod.value(out, "pm25")
+        if any(m == "pm25" for m, _ in needs) and pm_out is not None and pm_in is not None and pm_out >= pm_in:
+            return "keep_closed", [f"fine particles no lower outside: {outdoor_mod.describe(out, 'pm25')}"]
+        if outdoor_mod.value(out, "rain"):
+            return "none", ["raining outside"]
+        reasons = [NEED_TEXT[m].format(v=v) for m, v in needs]
+        reasons += [f"{outdoor_mod.LABEL[k]} outside: {outdoor_mod.describe(out, k)}"
+                    for k in ("pm25", "o3", "no2", "pm10") if outdoor_mod.value(out, k) is not None]
+        t = outdoor_mod.value(out, "temp")
+        if t is not None and (t < outdoor_mod.BRIEF_BELOW_C or t > outdoor_mod.BRIEF_ABOVE_C):
+            return "open_brief", reasons + [f"{t:.0f} °C outside: {outdoor_mod.describe(out, 'temp')}"]
+        return "open", reasons
+    if possible:
+        how = {"co2_fall": "CO₂ fell fast", "temp_toward_outside": "temperature moved towards outside"}
+        return "check_window", [" and ".join(how.get(h, h) for h in possible["how"]) + " (not confirmed)"]
+    if needs:
+        return "none", ["outdoor air not measured within 2 miles"]
+    return "none", []
 
 
 class WindowAdvisor:
     """Works out every room's advice each minute in the background.
 
     store: store.Store; rooms_fn() -> room ids; state_fn() -> the /api/state dict (for alarms);
-    outdoor: outdoor.Outdoor; outdoor_co2_fn() -> ventilation.py's outdoor CO2 figure or None."""
+    outdoor: outdoor.Outdoor; outdoor_co2_fn() -> ventilation.py's outdoor CO2 figure or None;
+    need: indoor Elevated levels; emit(kind, **data): the hub's event log."""
 
-    def __init__(self, store, rooms_fn, state_fn, outdoor=None, outdoor_co2_fn=lambda: None):
+    def __init__(self, store, rooms_fn, state_fn, outdoor=None, outdoor_co2_fn=lambda: None,
+                 need=None, emit=None):
         self.store, self.rooms_fn, self.state_fn = store, rooms_fn, state_fn
         self.outdoor = outdoor or outdoor_mod.Outdoor()
         self.outdoor_co2_fn = outdoor_co2_fn
-        self.windows = {}       # room -> {"opened_at", "how", "dir", "ext"} (a guessed opening)
-        self.closed = {}        # room -> when a guessed opening was judged closed again
+        self.need = dict(need or NEED_DEFAULT)
+        self.emit = emit or (lambda kind, **data: None)
         self.manual = {}        # room -> {"open": bool, "at": t}
+        self.signs = {}         # room -> {"at", "how", "ach"}: the latest airflow change (unconfirmed)
         self.shown = {}         # room -> advice dict on screen
-        self.pending = {}       # room -> (advice, since) waiting out HOLD_S
-        self.hold_s = HOLD_S
+        self.pending = {}       # room -> (advice, since) waiting out the hold
         self.lock = threading.Lock()
         self._started = False
 
     # ---- whether a window is open ----
-    def set_manual(self, room, is_open, now=None):
+    def set_manual(self, room, is_open, by="hub", now=None):
+        now = now or time.time()
         with self.lock:
             if is_open is None:
                 self.manual.pop(room, None)
             else:
-                self.manual[room] = {"open": bool(is_open), "at": now or time.time()}
-                if not is_open:
-                    self.windows.pop(room, None)
-                    self.closed[room] = now or time.time()
+                self.manual[room] = {"open": bool(is_open), "at": now}
+                self.signs.pop(room, None)
+            if room in self.shown:      # show the mark at once; the advice follows on the next pass
+                self.shown[room]["window"] = (
+                    {"open": bool(is_open), "source": "manual", "since": now} if is_open is not None
+                    else {"open": False, "source": None, "since": None})
+                if is_open is not None:
+                    self.shown[room]["possible_opening"] = None
+        self.emit("window", room=room, open=is_open, by=by)
 
-    def _window(self, room, s, out, now):
-        """(is open, info) from a manual flag, or else from the sensors."""
-        man = self.manual.get(room)
-        if man and now - man["at"] < MANUAL_MAX_S:
-            return man["open"], {"source": "manual", "opened_at": man["at"] if man["open"] else None}
-        w = self.windows.get(room)
+    def _confirmed(self, room, now):
+        m = self.manual.get(room)
+        if m and now - m["at"] < MANUAL_MAX_S:
+            return m
+        return None
+
+    def _sign(self, room, s, out, now):
+        """The latest airflow change that looks like an opening (unconfirmed), or None."""
         found = wi.detect_opening(s, out, self.outdoor_co2_fn())
         if found:
-            t_open = now - (len(s["co2"]) - 1 - found["index"]) * 60
-            new = not w or t_open - w["opened_at"] > wi.WINDOW_MIN * 60
-            if new and t_open > self.closed.get(room, 0):      # not the opening we already saw close
-                w = self.windows[room] = {"opened_at": t_open, "how": found["how"], "dir": None, "ext": None}
-        if not w:
-            return False, None
-        # Closed again? Too long ago, or the room warms (cools) back away from the outdoor temperature
-        t_in, t_out = wi._med(s["temp"][-3:]), (out or {}).get("temp")
-        if t_in is not None and t_out is not None:
-            if w["dir"] is None:
-                w["dir"], w["ext"] = (-1 if t_out < t_in else 1), t_in
-            if w["dir"] < 0:
-                w["ext"] = min(w["ext"], t_in)
-                back = t_in - w["ext"]
-            else:
-                w["ext"] = max(w["ext"], t_in)
-                back = w["ext"] - t_in
-            if back >= CLOSE_TEMP_BACK:
-                self.windows.pop(room, None)
-                self.closed[room] = now
-                return False, None
-        if now - w["opened_at"] > OPEN_GUESS_MAX_S:
-            self.windows.pop(room, None)
-            self.closed[room] = now
-            return False, None
-        return True, {"source": "sensors", "opened_at": w["opened_at"], "how": w["how"]}
+            at = now - (len(s["co2"]) - 1 - found["index"]) * 60
+            cur = self.signs.get(room)
+            if not cur or at - cur["at"] > wi.WINDOW_MIN * 60:
+                self.signs[room] = {"at": at, "how": found["how"], "ach": found.get("ach")}
+        sign = self.signs.get(room)
+        if sign and now - sign["at"] > CHECK_MAX_S:
+            return None
+        return sign
 
     # ---- one pass ----
     def evaluate(self, now=None):
@@ -188,49 +189,60 @@ class WindowAdvisor:
         out = self.outdoor.get(now)
         rooms = list(self.rooms_fn())
         series = {r: wi.recent(self.store, r, now) for r in rooms}
-        state = self.state_fn()
-        alarm = gas_alarm(state)
+        alarm = gas_alarm(self.state_fn())
         with self.lock:
             for r in rooms:
                 s = series[r]
-                is_open, winfo = self._window(r, s, out, now)
+                man = self._confirmed(r, now)
+                confirmed_open = bool(man and man["open"])
+                sign = None if man else self._sign(r, s, out, now)
                 idx = None
-                if is_open and winfo.get("opened_at"):
-                    idx = max(0, len(s["co2"]) - 1 - int((now - winfo["opened_at"]) // 60))
-                sources = wi.attribute(s, idx if is_open else None, out)
+                if confirmed_open:
+                    idx = max(0, len(s["co2"]) - 1 - int((now - man["at"]) // 60))
+                sources = wi.attribute(s, idx, out, confirmed=confirmed_open)
                 spread_info = None
                 for m, d in sources.items():
                     if d["verdict"] == "outside":
                         order = wi.spread(series, m)
                         if len(order) > 1 and order[0][0] == r:
-                            later = ", ".join(f"{o} {i - order[0][1]} min later" for o, i in order[1:]
-                                              if i - order[0][1] >= 2)
+                            later = ", ".join(f"{o} {i - order[0][1]} min later" for o, i in order[1:] if i - order[0][1] >= 2)
                             if later:
                                 spread_info = f"came in here first, then reached {later}"
                         break
-                advice, reasons = decide(s, out, is_open, sources, spread_info)
+                advice, reasons = decide(s, out, confirmed_open, sign, sources, self.need, spread_info)
                 if alarm:
                     advice, reasons = "none", ["gas alarm: follow the alarm instead"]
-                self._hold(r, advice, reasons, now, immediate=alarm)
-                self.shown[r].update(window={"open": is_open, **(winfo or {})}, sources=sources)
+                self._hold(r, advice, reasons, now, out, immediate=alarm)
+                self.shown[r].update(
+                    window={"open": confirmed_open, "source": "manual" if man else None,
+                            "since": man["at"] if man else None},
+                    possible_opening=({**sign, "confirmed": False} if sign else None),
+                    sources=sources)
         return self.result(now)
 
-    def _hold(self, room, advice, reasons, now, immediate=False):
+    def _hold(self, room, advice, reasons, now, out, immediate=False):
         cur = self.shown.get(room)
         if cur is None:
             cur = self.shown[room] = dict(advice="none", text="", reasons=[], since=now)
+        changed = False
         if advice == cur["advice"] or immediate:
             self.pending.pop(room, None)
-            if advice != cur["advice"]:
+            changed = advice != cur["advice"]
+            if changed:
                 cur.update(advice=advice, since=now)
             cur.update(text=TEXT[advice], reasons=reasons)
-            return
-        p = self.pending.get(room)
-        if not p or p[0] != advice:
-            self.pending[room] = (advice, now)
-        elif now - p[1] >= self.hold_s:
-            self.pending.pop(room, None)
-            cur.update(advice=advice, text=TEXT[advice], reasons=reasons, since=now)
+        else:
+            p = self.pending.get(room)
+            hold = SHORT_HOLD_S if advice in SHORT else HOLD_S
+            if not p or p[0] != advice:
+                self.pending[room] = (advice, now)
+            elif now - p[1] >= hold:
+                self.pending.pop(room, None)
+                cur.update(advice=advice, text=TEXT[advice], reasons=reasons, since=now)
+                changed = True
+        if changed:
+            self.emit("window_advice", room=room, advice=cur["advice"], text=cur["text"], reasons=cur["reasons"],
+                      outdoor=outdoor_mod.sources(out))
 
     # ---- reading ----
     def result(self, now=None):
@@ -238,13 +250,17 @@ class WindowAdvisor:
         out = self.outdoor.get(now)
         return dict(rooms={r: dict(v, pending=(self.pending[r][0] if r in self.pending else None))
                            for r, v in self.shown.items()},
-                    outdoor=out, outdoor_error=self.outdoor.error if out is None else None,
-                    site=dict(lat=outdoor_mod.LAT, lon=outdoor_mod.LON), at=now)
+                    outdoor=out, outdoor_error=self.outdoor.error,
+                    site=dict(lat=outdoor_mod.LAT, lon=outdoor_mod.LON, radius_km=round(outdoor_mod.RADIUS_KM, 2)),
+                    at=now)
 
     def room(self, room_id):
         r = self.shown.get(room_id)
-        return None if r is None else dict(advice=r["advice"], text=r["text"], reasons=r["reasons"],
-                                           window_open=r.get("window", {}).get("open"))
+        if r is None:
+            return None
+        return dict(advice=r["advice"], text=r["text"], reasons=r["reasons"],
+                    window_open=r.get("window", {}).get("open"),
+                    possible_opening=r.get("possible_opening") is not None)
 
     def start(self):
         if self._started:

@@ -51,6 +51,7 @@ from flask import Flask, Response, jsonify, request, send_from_directory
 from bos import BOSDetector
 import registry
 import store
+import outdoor
 import ventilation
 import window_advisor
 
@@ -76,9 +77,7 @@ STORE = store.Store()   # local history (charts, History log); works with no int
 EVENT_LISTENERS.append(STORE.add_event)
 # fresh-air rate per room and room-to-room air movement, from the stored readings (ventilation.py)
 VENT = ventilation.Ventilation(STORE, lambda: list(room_names()))
-# open / close the window advice per room, from outdoor air (Open-Meteo) and the indoor readings
-WINDOW = window_advisor.WindowAdvisor(STORE, lambda: list(room_names()), lambda: snapshot()[0],
-                                      outdoor_co2_fn=lambda: VENT.result.get("outdoor_co2"))
+
 CLOUD = None            # the cloud link, when ~/.haven/cloud.env exists
 
 
@@ -172,6 +171,29 @@ METRICS = {
 # Values the SEN6x uses to mean "not available yet"
 INVALID_AT_OR_ABOVE = {"pm25": 6553.0, "pm10": 6553.0, "voc": 3276.0, "nox": 3276.0, "co2": 65535, "rh": 327.0}
 PM_SMOOTHING = 0.2      # exponential smoothing on PM2.5 and PM10 (the AQI itself is a 24 h average)
+
+
+def _store_outdoor(reading):
+    """Keep every outdoor observation in the history (room "outdoor"), one row per source, so each
+    piece of window advice can be traced to the measurements behind it."""
+    by_src = {}
+    for key, ob in (reading.get("obs") or {}).items():
+        if isinstance(ob.get("value"), bool):
+            continue
+        src = f"outdoor:{ob.get('source')}:{ob.get('id')}"
+        by_src.setdefault(src, ({}, ob["observed"]))[0][key] = ob["value"]
+    for src, (metrics, observed) in by_src.items():
+        STORE.add_reading(src, "outdoor", metrics, observed)
+
+
+# window advice per room, from outdoor air measured within 2 miles (outdoor.py) and the indoor readings
+WINDOW = window_advisor.WindowAdvisor(
+    STORE, lambda: list(room_names()), lambda: snapshot()[0],
+    outdoor=outdoor.Outdoor(on_reading=_store_outdoor),
+    outdoor_co2_fn=lambda: VENT.result.get("outdoor_co2"),
+    need={"co2": METRICS["co2"]["attention"], "voc": METRICS["voc"]["attention"],
+          "rh": METRICS["rh"]["attention"], "pm25": METRICS["pm25"]["attention"]},
+    emit=lambda kind, **data: emit_event(kind, **data))
 
 # ---------------------------------------------------------------------------
 # Gas plume detection (BOS) on each gas node's camera
@@ -1240,9 +1262,10 @@ def airflow_api():
 
 @app.get("/api/window")
 def window_api():
-    """Window advice for every room (open / open_brief / keep_closed / close / none, with the
-    reasons), whether each window looks open, where rising pollution comes from, and the
-    outdoor air it was judged against."""
+    """Window advice for every room (open / open_brief / keep_closed / check_window / close /
+    none, with the reasons), whether a window was marked open, any unconfirmed airflow change,
+    where rising pollution comes from, and the outdoor measurements (with their sources) it was
+    judged against."""
     if not WINDOW.shown:
         WINDOW.evaluate()
     return jsonify(WINDOW.result())
@@ -1252,9 +1275,14 @@ def window_api():
 def window_set(room_id):
     """Tell the hub a window is open or closed: {"open": true | false}, or null to go back to
     guessing from the sensors."""
+    if room_id not in room_names():
+        return jsonify(error="unknown room"), 404
     d = request.get_json(force=True, silent=True) or {}
-    WINDOW.set_manual(room_id, d.get("open"))
-    return jsonify(room=room_id, open=d.get("open"))
+    is_open = d.get("open")
+    if is_open not in (True, False, None):
+        return jsonify(error='"open" must be true, false or null'), 400
+    WINDOW.set_manual(room_id, is_open, by=d.get("by", "hub screen"))
+    return jsonify(room=room_id, open=is_open)
 
 
 @app.post("/api/system/restart")
