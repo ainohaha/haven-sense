@@ -189,7 +189,7 @@ export function Room(props: PhoneProps & { route: PhoneRoute }) {
   }
 
   const offline = room.level === 'unknown'
-  const climate = [room.temp != null ? `${room.temp.toFixed(1)} °C` : null, room.humidity != null ? `${Math.round(room.humidity)}% Humidity` : null]
+  const climate = [room.temp != null ? `${(room.temp * 9 / 5 + 32).toFixed(1)} °F` : null, room.humidity != null ? `${Math.round(room.humidity)}% Humidity` : null]
     .filter(Boolean)
     .join(' | ')
   const keys = ORDER.filter((k) => room.metrics.some((x) => x.key === k))

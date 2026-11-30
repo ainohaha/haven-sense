@@ -94,7 +94,7 @@ So for its first 6 h the NOx index is shown although it is not yet within Sensir
 
 ## Temperature units (2026-11-30)
 
-Temperatures are measured, stored, compared and kept in the audit trail in °C, as the sensors and Synoptic report them (each stored outdoor observation carries its unit). The hub shows them in °F: the room page's climate line and the advice reasons ("cold outside: 27 °F (Allston, 1.1 km, 2 PM)"), converted with F = C × 9/5 + 32. The phone app still shows °C.
+Temperatures are measured, stored, compared and kept in the audit trail in °C, as the sensors and Synoptic report them (each stored outdoor observation carries its unit). The hub and the phone app show them in °F: the room pages's climate line and the advice reasons ("cold outside: 27 °F (Allston, 1.1 km, 2 PM)"), converted with F = C × 9/5 + 32. The phone app shows °F the same way.
 
 ## Tests
 
