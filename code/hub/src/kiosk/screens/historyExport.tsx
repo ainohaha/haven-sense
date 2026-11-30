@@ -67,7 +67,7 @@ function Destination({ on, icon, title, text, soon, last, onClick }: { on: boole
 }
 
 /** A QR code as crisp SVG squares (qrcode-generator) */
-function Qr({ text, size }: { text: string; size: number }) {
+export function Qr({ text, size }: { text: string; size: number }) {
   const { n, d } = useMemo(() => {
     const q = qrcode(0, 'M')
     q.addData(text)

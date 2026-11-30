@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
-import { CLOUD, installAppLinks, sendLoginLink, useSession } from '../cloud'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { CLOUD, cleanCode, installAppLinks, pairCodeFromUrl, pairPhone, sendLoginLink, useMembership, useSession } from '../cloud'
 import { useHubConnection } from '../hub'
 import { DEMO_METRIC, DEMO_ROOM, DEMO_SCREEN, PHONE_DEMO, phoneDemoLink } from './demo'
 import { tabOf, type PhoneProps, type PhoneRoute } from './routes'
@@ -52,8 +52,21 @@ function initialRoute(): PhoneRoute {
 const TAB_ROOT: Record<Tab, PhoneRoute> = { home: { name: 'home' }, history: { name: 'history' }, birds: { name: 'birds' }, settings: { name: 'settings' } }
 
 export default function PhoneApp() {
+  const cloud = CLOUD && !PHONE_DEMO
   const { session, ready } = useSession()
-  if (CLOUD && !PHONE_DEMO && ready && !session) return <Login />
+  // A scanned "Add a phone" QR opens the app with #pair=<code>: redeem it straight away
+  const [scanned, setScanned] = useState(() => (cloud ? pairCodeFromUrl() : null))
+  const [again, setAgain] = useState(0)
+  const member = useMembership(cloud ? session : null, again)
+  // Once the code screen is up it stays up while it signs in (the new session re-checks membership)
+  const pairing = useRef(false)
+  if (cloud) {
+    if (!ready || (session && member === null && !scanned && !pairing.current)) return <Shell><div className="h-full" /></Shell>
+    if (!session || member !== true || scanned) {
+      pairing.current = true
+      return <Pair scanned={scanned} onPaired={() => { pairing.current = false; setScanned(null); setAgain((n) => n + 1) }} />
+    }
+  }
   return <Main />
 }
 
@@ -141,7 +154,86 @@ export function Shell({ children }: { children: React.ReactNode }) {
   )
 }
 
-function Login() {
+/** No account: the hub's screen shows a one-time code (Settings > Household > Add a phone) */
+function Pair({ scanned, onPaired }: { scanned: string | null; onPaired: () => void }) {
+  const [code, setCode] = useState(scanned ? `${scanned.slice(0, 4)}-${scanned.slice(4)}` : '')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [email, setEmail] = useState(false)
+
+  const connect = useCallback(async (c: string) => {
+    setBusy(true)
+    setError(null)
+    const err = await pairPhone(c)
+    setBusy(false)
+    if (err) setError(err)
+    else onPaired()
+  }, [onPaired])
+
+  const tried = useRef(false) // a scanned code is redeemed once (each code works once)
+  useEffect(() => {
+    if (scanned && !tried.current) {
+      tried.current = true
+      void connect(scanned)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  if (email) return <Login onBack={() => setEmail(false)} />
+  return (
+    <Shell>
+      <div className="flex h-full flex-col">
+        <StatusBar />
+        <div className="flex flex-1 flex-col gap-6 px-6 pt-16">
+          <img src="/haven/logo.svg" alt="Haven" className="h-[41px] w-[66px]" />
+          <PageTitle>Connect to your hub</PageTitle>
+          <p className="text-[15px] leading-[22px] text-muted">
+            On the hub, open Settings, then Household, then Add a phone. Scan the code with this phone’s camera, or type it here.
+          </p>
+          <form
+            className="flex flex-col gap-3"
+            onSubmit={(e) => {
+              e.preventDefault()
+              void connect(code)
+            }}
+          >
+            <label htmlFor="code" className="text-[13px] font-medium text-muted">
+              Code from the hub
+            </label>
+            <input
+              id="code"
+              required
+              inputMode="text"
+              autoCapitalize="characters"
+              autoComplete="one-time-code"
+              autoCorrect="off"
+              spellCheck={false}
+              maxLength={9}
+              placeholder="ABCD-2345"
+              value={code}
+              onChange={(e) => {
+                const c = cleanCode(e.target.value).slice(0, 8)
+                setCode(c.length > 4 ? `${c.slice(0, 4)}-${c.slice(4)}` : c)
+              }}
+              className="h-[54px] rounded-[15px] border border-[#e3e1d8] bg-card px-4 font-mono text-[22px] tracking-[3px] text-ink"
+            />
+            <BigButton className="mt-2" disabled={busy || cleanCode(code).length !== 8}>{busy ? 'Connecting…' : 'Connect'}</BigButton>
+            {error && <p className="text-[13px] leading-[18px] text-danger">{error}</p>}
+          </form>
+          <p className="text-[13px] leading-[18px] text-muted">
+            No account needed. Each code works once, for 10 minutes. If you added Haven to your Home Screen, open it from there and type the code, so the app there is the one that connects.
+          </p>
+          <button type="button" onClick={() => setEmail(true)} className="self-start text-[13px] font-medium text-muted underline">
+            Sign in with email instead
+          </button>
+        </div>
+        <HomeIndicator />
+      </div>
+    </Shell>
+  )
+}
+
+function Login({ onBack }: { onBack: () => void }) {
   const [email, setEmail] = useState('')
   const [sent, setSent] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -180,6 +272,9 @@ function Login() {
               {error && <p className="text-[13px] text-danger">{error}</p>}
             </form>
           )}
+          <button type="button" onClick={onBack} className="self-start text-[13px] font-medium text-muted underline">
+            Use a code from the hub instead
+          </button>
         </div>
         <HomeIndicator />
       </div>

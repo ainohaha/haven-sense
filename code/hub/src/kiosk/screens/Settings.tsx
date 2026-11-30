@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { api, usePoll, type Bird, type HubStatus, type Settings } from '../api'
 import type { ScreenProps, SettingsSection } from '../routes'
 import { Icon, Toggle } from '../ui'
+import { PairPhoneDialog } from './pairPhone'
 import { DEMO_CAMERA_ROOMS, DEMO_FIRMWARE, DEMO_HUB, DEMO_SETTINGS } from './settingsDemo'
 import {
   ChoiceDialog, clock12, ConfirmDialog, Group, InfoDialog, PaneTitle, QuietHoursDialog, Row, SliderRow, TextDialog, ToggleRow, Value,
@@ -431,7 +432,7 @@ function WifiPane({ s, save, hub, props, open, close, active }: PaneCtx) {
 
 // ---------------------------------------------------------------- Household
 
-function HouseholdPane({ hub }: PaneCtx) {
+function HouseholdPane({ hub, open, close, props }: PaneCtx) {
   const cloud = hub?.cloud
   const app = !cloud ? '…' : !cloud.enabled ? 'Not set up' : cloud.online ? 'Connected' : 'Offline'
   return (
@@ -445,7 +446,13 @@ function HouseholdPane({ hub }: PaneCtx) {
         control={<Value text={app} chevron={false} />}
       />
       <div className="h-5" />
-      <Row title="Invite someone" description="Send a link to join this home from the Haven app" control={<Value text="In the Haven app" chevron={false} />} last />
+      <Row
+        title="Add a phone"
+        description={cloud?.enabled ? 'Show a code the phone scans to join this home, no account needed' : 'Link the hub to the Haven app first'}
+        control={<Value text={cloud?.enabled || props.demo ? 'Show code' : 'Not set up'} chevron={!!cloud?.enabled || props.demo} />}
+        onClick={cloud?.enabled || props.demo ? () => open(<PairPhoneDialog onClose={close} demo={props.demo} />) : undefined}
+        last
+      />
     </>
   )
 }

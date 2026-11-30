@@ -35,6 +35,8 @@ jobs:
         run: pytest -q test_ventilation.py
       - name: Airflow and plume detection
         run: pytest -q test_airflow.py test_bos.py
+      - name: Phone pairing codes
+        run: pytest -q test_pair.py
       - name: Gas node LED colours (built with g++)
         run: pytest -q ../../arduino/tests/test_led_state.py
 

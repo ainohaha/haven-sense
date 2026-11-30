@@ -188,3 +188,48 @@ language sql stable security invoker set search_path = public as $$
   group by 1 order by 1
 $$;
 grant execute on function public.haven_history(uuid, text, text, timestamptz, timestamptz, int) to authenticated;
+
+-- ---------------------------------------------------------------- added 2026-11-30 (pair a phone by QR)
+-- Safe to run again. A phone joins a home without an email or password: the hub's screen shows a
+-- one-time code (and a QR with it); the phone signs in anonymously (Authentication > Sign In /
+-- Providers > allow anonymous sign-ins) and calls haven_pair(code). Seeing the hub's screen is the
+-- proof of access. Only a SHA-256 of each code is stored, so this table cannot be used to pair.
+create table if not exists public.home_pair_codes (
+  code_hash text primary key,
+  home_id uuid not null references public.homes on delete cascade,
+  expires_at timestamptz not null,
+  used_at timestamptz,
+  used_by uuid references auth.users on delete set null,
+  created_at timestamptz not null default now()
+);
+alter table public.home_pair_codes enable row level security;   -- no policies: the hub (service key) and haven_pair() only
+
+-- Codes are typed as shown ("ABCD-EFGH") or come from the QR; spaces, dashes and case do not matter
+create or replace function public.haven_pair(code text) returns uuid
+  language plpgsql security definer set search_path = public, extensions as
+$$
+declare
+  h uuid;
+begin
+  if auth.uid() is null then
+    raise exception 'Not signed in';
+  end if;
+  update public.home_pair_codes
+     set used_at = now(), used_by = auth.uid()
+   where code_hash = encode(digest(upper(regexp_replace(coalesce(code, ''), '[^A-Za-z0-9]', '', 'g')), 'sha256'), 'hex')
+     and used_at is null and expires_at > now()
+  returning home_id into h;
+  if h is null then
+    raise exception 'This code is not valid any more. Show a new one on the hub: Settings > Household > Add a phone.';
+  end if;
+  insert into public.home_members (home_id, user_id, role) values (h, auth.uid(), 'phone')
+    on conflict do nothing;
+  return h;
+end
+$$;
+revoke all on function public.haven_pair(text) from public;
+grant execute on function public.haven_pair(text) to authenticated;
+
+-- A phone can leave its home (Settings > Remove this phone)
+drop policy if exists "leave home" on public.home_members;
+create policy "leave home" on public.home_members for delete using (user_id = auth.uid());

@@ -43,6 +43,70 @@ export async function signOut() {
   await supabase?.auth.signOut()
 }
 
+// ---- pairing this phone with a home, no account (schema.sql: haven_pair) ----
+// The hub's screen (Settings > Household > Add a phone) shows a one-time code, also as a QR that
+// opens <app>/#pair=<code>. The phone signs in anonymously (a hidden identity, kept on this
+// phone) and redeems the code; the database then lets it read that home and send it commands.
+
+/** "abcd-2345" -> "ABCD2345": letters and digits only, as the database compares them */
+export const cleanCode = (code: string) => code.replace(/[^A-Za-z0-9]/g, '').toUpperCase()
+
+/** The code from a scanned QR (#pair=...), removed from the address so it is not reused or shared */
+export function pairCodeFromUrl(): string | null {
+  const m = window.location.hash.match(/pair=([A-Za-z0-9-]+)/)
+  if (!m) return null
+  window.history.replaceState(null, '', window.location.pathname + window.location.search)
+  return cleanCode(m[1])
+}
+
+export async function pairPhone(code: string): Promise<string | null> {
+  if (!supabase) return 'Not set up for the cloud'
+  const c = cleanCode(code)
+  if (c.length !== 8) return 'The code has 8 letters and numbers, like ABCD-2345.'
+  const { data } = await supabase.auth.getSession()
+  if (!data.session) {
+    const r = await supabase.auth.signInAnonymously()
+    if (r.error) {
+      return /anonymous/i.test(r.error.message)
+        ? 'Pairing is not switched on yet: in Supabase, allow anonymous sign-ins (Authentication settings).'
+        : r.error.message
+    }
+  }
+  const { error } = await supabase.rpc('haven_pair', { code: c })
+  return error ? error.message : null
+}
+
+/** Is the signed-in phone part of a home yet? null while checking. `again` re-checks (after pairing). */
+export function useMembership(session: Session | null, again = 0): boolean | null {
+  const [member, setMember] = useState<boolean | null>(null)
+  useEffect(() => {
+    if (!supabase || !session) return setMember(null)
+    let stop = false
+    setMember(null)
+    supabase.from('home_members').select('home_id').limit(1).then(({ data, error }) => {
+      if (!stop) setMember(!error && !!data?.length)
+    })
+    return () => {
+      stop = true
+    }
+  }, [session, again])
+  return member
+}
+
+export const isPairedPhone = (session: Session | null) => !!session?.user?.is_anonymous
+
+/** Remove this phone: leave the home, stop its alerts, forget the hidden identity */
+export async function removePhone(): Promise<void> {
+  if (!supabase) return
+  const { data } = await supabase.auth.getUser()
+  const me = data.user?.id
+  if (me) {
+    await supabase.from('push_subscriptions').delete().eq('user_id', me)
+    await supabase.from('home_members').delete().eq('user_id', me)
+  }
+  await supabase.auth.signOut()
+}
+
 // ---- the home's live data ----
 export type CloudRows = {
   home: string | null
