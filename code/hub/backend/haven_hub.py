@@ -43,6 +43,7 @@ import secrets
 import subprocess
 import threading
 import time
+import urllib.error
 import urllib.request
 
 import cv2
@@ -1018,7 +1019,11 @@ def pair_phone():
         return jsonify(error="this hub is not linked to the Haven app (no cloud.env)"), 409
     try:
         p = CLOUD.create_pair_code()
-    except Exception as e:   # offline, or Supabase refused (schema not updated?)
+    except urllib.error.HTTPError as e:   # Supabase answered but refused: say why (schema not updated?)
+        detail = e.read().decode(errors="replace")[:300]
+        log.warning("pair: Supabase refused the code (%s): %s", e.code, detail)
+        return jsonify(error=f"the Haven app refused the code ({e.code}); run code/cloud/schema.sql again in Supabase"), 502
+    except Exception as e:   # offline
         log.warning("pair: could not create a code: %s", e)
         return jsonify(error="could not reach the Haven app; check the hub's internet"), 503
     emit_event("phone_code", room=None, by="hub screen")

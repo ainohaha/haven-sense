@@ -62,3 +62,20 @@ def test_only_the_hub_screen_can_make_codes(tmp_path, monkeypatch):
     r = client.post("/api/pair", environ_base={"REMOTE_ADDR": "127.0.0.1"})
     j = r.get_json()
     assert r.status_code == 200 and re.fullmatch(r"\w{4}-\w{4}", j["code"]) and j["url"].startswith("https://haven.example/#pair=")
+
+
+def test_a_refusal_says_why(tmp_path, monkeypatch):
+    """Supabase's reason (e.g. a column the old schema still requires) goes to the log and the screen."""
+    import io
+    import urllib.error
+    monkeypatch.setenv("HAVEN_SETTINGS", str(tmp_path / "s.json"))
+    monkeypatch.setenv("HAVEN_HISTORY", str(tmp_path / "h.sqlite"))
+    import haven_hub
+    c = make_cloud(tmp_path)
+
+    def refuse(*a, **k):
+        raise urllib.error.HTTPError("u", 400, "Bad Request", {}, io.BytesIO(b'{"code":"23502","message":"null value in column \\"expires_at\\""}'))
+    c.rest.call = refuse
+    monkeypatch.setattr(haven_hub, "CLOUD", c)
+    r = haven_hub.app.test_client().post("/api/pair", environ_base={"REMOTE_ADDR": "127.0.0.1"})
+    assert r.status_code == 502 and "schema.sql" in r.get_json()["error"]
