@@ -309,3 +309,36 @@ def test_outdoor_goes_stale():
     o = outdoor.Outdoor(fetch_fn=lambda now: None)
     o.latest = {"at": NOW, "obs": {"pm25": dict(ob(6.0), observed=NOW - outdoor.MAX_AGE_S - 1)}, "errors": []}
     assert o.get(NOW) is None
+
+
+def test_live_answer_shapes_2026_11_30():
+    """Trimmed real answers for SEAS (fetched 2026-11-30 03:44 UTC), so a format change shows up here."""
+    now = outdoor._utc_epoch("2026-11-30T03:44:51")
+    kenmore = dict(Latitude=42.3489, Longitude=-71.097702, AQI=41, Category=1, SiteName="Boston - Kenmore Sq",
+                   AgencyName="Massachusetts Dept. of Environmental Protection",
+                   FullAQSCode="250250002", IntlAQSCode="840250250002")
+    airnow = [dict(kenmore, UTC="2026-11-30T02:00", Parameter="NO2", Unit="PPB", Value=13.0, RawConcentration=13.0),
+              dict(kenmore, UTC="2026-11-30T03:00", Parameter="PM2.5", Unit="UG/M3", Value=7.3,
+                   RawConcentration=-999.0)]                    # newest hour: NowCast posted, raw hour not yet
+    obs = outdoor.parse_airnow(airnow, now)
+    assert obs["pm25"]["value"] == 7.3 and obs["pm25"]["raw_1h"] is None
+    assert obs["no2"]["value"] == 13.0 and obs["no2"]["observed"] == outdoor._utc_epoch("2026-11-30T02:00")
+    assert 2.8 < obs["pm25"]["distance_km"] < 2.9
+
+    # PurpleAir returns sensor_index first although it is not asked for; humidity can be null
+    purpleair = {"fields": ["sensor_index", "last_seen", "name", "location_type", "latitude", "longitude",
+                            "humidity", "pm2.5_cf_1_a", "pm2.5_cf_1_b"],
+                 "data": [[301975, 1796010222, "O23", 0, 42.35936, -71.12449, 61, 8.8, 15.2],
+                          [302013, 1796010233, "O18", 0, 42.359196, -71.12438, 62, 12.0, 13.8],
+                          [177905, 1796010236, "Gibbens St", 0, 42.388203, -71.10518, None, 12.1, 12.3]]}
+    pa = outdoor.parse_purpleair(purpleair, 1796010292)["pm25"]
+    assert pa["id"] == "purpleair:302013" and pa["value"] == 7.2   # O23 is 0.02 km nearer; O18 is newer
+
+    synoptic = {"UNITS": {"air_temp": "Celsius", "relative_humidity": "%"}, "STATION": [
+        {"STID": "D7355", "NAME": "DW7355 Watertown", "LATITUDE": "42.37367", "LONGITUDE": "-71.1505",
+         "MNET_ID": "65", "DISTANCE": 1.44,                         # DISTANCE is in miles; not used
+         "OBSERVATIONS": {"air_temp_value_1": {"value": 7.222, "date_time": "2026-11-30T03:30:00Z"},
+                          "relative_humidity_value_1": {"value": 84.0, "date_time": "2026-11-30T03:30:00Z"}}}]}
+    sy = outdoor.parse_synoptic(synoptic, now)
+    assert sy["temp"]["value"] == 7.2 and sy["rh"]["value"] == 84.0 and sy["temp"]["id"] == "D7355"
+    assert 2.3 < sy["temp"]["distance_km"] < 2.35 and "rain" not in sy

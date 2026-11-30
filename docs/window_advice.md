@@ -29,7 +29,7 @@ Checked by running the PR's tests (10 pass) and four extra probes on its code.
 
    | Source | What | Key | Notes |
    |---|---|---|---|
-   | EPA AirNow, "Hourly Observations by Monitoring Site" (`/aq/data/`, still supported after the 2026-09-30 retirement of six older endpoints) | PM2.5 (NowCast), PM10, ozone, NO₂ from regulatory monitors in range | `AIRNOW_API_KEY` (free, docs.airnowapi.org) | Likely nearest: MassDEP Boston - Kenmore Square, about 1.8 mi (PM2.5, NO₂ listed in MassDEP's 2021 report; confirm with a key) |
+   | EPA AirNow, "Hourly Observations by Monitoring Site" (`/aq/data/`, still supported after the 2026-09-30 retirement of six older endpoints) | PM2.5 (NowCast), PM10, ozone, NO₂ from regulatory monitors in range | `AIRNOW_API_KEY` (free, docs.airnowapi.org) | Likely nearest: MassDEP Boston - Kenmore Square, about 1.8 mi (PM2.5, NO₂; confirmed live, see below) |
    | PurpleAir API v1 | PM2.5 only, outdoor sensors in range, used only when no AirNow monitor has PM2.5 in range | `PURPLEAIR_API_KEY` (paid points, develop.purpleair.com) | Corrected with EPA's US-wide equation, PM2.5 = 0.524 × PA(cf_1, mean of channels A and B) − 0.0862 × RH + 5.75 (Barkjohn et al. 2021, AMT 14, 4617, Eq. 10); used only when channels A and B differ by < 5 µg/m³ or < 61 % (the paper's rule). The equation was fitted on 24 h averages and EPA's smoke map now uses a newer correction, so PurpleAir values are labelled as corrected sensor data. PurpleAir PM10 is not used (no EPA correction). |
    | Synoptic (MesoWest networks), `stations/latest` | Air temperature, humidity, rain in the last hour from the nearest station in range | `SYNOPTIC_TOKEN` (generated from a Synoptic API key; 14-day trial, then paid) | Synoptic's range check removes implausible values |
 
@@ -62,7 +62,7 @@ Checked by running the PR's tests (10 pass) and four extra probes on its code.
 
 ## Tests
 
-`code/hub/backend/test_window.py`, 23 tests, all passing with the same noise every run.
+`code/hub/backend/test_window.py`, 24 tests, all passing with the same noise every run.
 
 | Area | Tests |
 |---|---|
@@ -71,10 +71,48 @@ Checked by running the PR's tests (10 pass) and four extra probes on its code.
 | Marked open | a mark shows at once; marked open with smoke coming in gives "close", with the spread to the next room; marked open with poor outdoor air gives "close"; marked open with outdoor unknown gives no "outside" |
 | Sources | the NOx index is never compared with NO₂; cooking counts as inside |
 | Safety and input | a gas alarm hides the advice at once; an unknown room gets 404 |
-| Outdoor parsers | AirNow (radius, -999, stale, nearest); PurpleAir (EPA equation, channel check, indoor and far sensors); AirNow takes precedence over PurpleAir; Synoptic (nearest station, stale); missing keys are reported, not guessed |
+| Outdoor parsers | AirNow (radius, -999, stale, nearest); PurpleAir (EPA equation, channel check, indoor and far sensors); AirNow takes precedence over PurpleAir; Synoptic (nearest station, stale); missing keys are reported, not guessed; live answer shapes from 2026-11-30 |
+
+## Live check for SEAS (2026-11-30)
+
+Run on 2026-11-30 at 03:44 UTC (22:44 EST on 29 Nov) with all three keys set: `outdoor.fetch(time.time())` for 42.3631, -71.1263, radius 2 miles (3.22 km). The raw answers (keys redacted) were compared with `parse_airnow`, `parse_purpleair` and `parse_synoptic`.
+
+### Field names and units
+
+No differences from what the code assumes. Notes:
+
+- AirNow: `Parameter` is "PM2.5" (the parser removes the dot), `Unit` is "UG/M3" or "PPB", times in `UTC` as "YYYY-MM-DDTHH:00". The newest hour can have a NowCast `Value` while `RawConcentration` is still -999; the parser keeps the NowCast and leaves `raw_1h` empty. The parser does not compare `Unit` with the expected unit; all units matched here.
+- PurpleAir: `sensor_index` comes back as the first field even though it is not requested; the parser relies on that. `humidity` is null on some sensors; those sensors are skipped (the EPA equation needs RH).
+- Synoptic: `air_temp` in Celsius and `relative_humidity` in %, as requested with `units=metric`. The station's `DISTANCE` field is in miles (1.44 for 2.31 km); the parser ignores it and computes its own distance.
+
+A test with trimmed copies of these answers was added (`test_live_answer_shapes_2026_11_30`), so a format change will fail it.
+
+### What is used
+
+| Value | Source | Site | Agency or network | Distance | Measured (UTC) | Value |
+|---|---|---|---|---|---|---|
+| PM2.5 | AirNow | Boston - Kenmore Sq (AQS 250250002) | Massachusetts Dept. of Environmental Protection | 2.83 km (1.76 mi) | 03:00 | 7.3 µg/m³ NowCast, AQI 41 |
+| NO₂ | AirNow | Boston - Kenmore Sq | same | 2.83 km | 02:00 | 13 ppb |
+| Temperature | Synoptic | D7355, "DW7355 Watertown" | network 65, APRSWXNET/CWOP (citizen weather stations) | 2.31 km (1.44 mi) | 03:30 | 7.2 °C |
+| Humidity | Synoptic | D7355 | same | 2.31 km | 03:30 | 84 % |
+
+**AirNow monitors within 2 miles:** one, Boston - Kenmore Sq (MassDEP, 2.83 km). Over the last 24 hours it reported only PM2.5 (25 of 25 hours) and NO₂ (22 of 25 hours). No other AirNow monitor is in range. At 03:44 UTC the 03:00 NO₂ hour was not yet posted, so NO₂ came from 02:00. AirNow is hourly and posts with a delay, so a missing latest hour may be a posting delay rather than the monitor being offline.
+
+**PurpleAir:** not asked during `fetch`, because AirNow had PM2.5 in range (as designed). Queried separately: 30 outdoor sensors in the search box, 24 within 2 miles. If AirNow PM2.5 were missing, the parser would use sensor 302013 ("O18", 0.46 km), A/B check passed (12.0 and 13.8 µg/m³, 14 %), corrected PM2.5 7.2 µg/m³, which agrees with Kenmore's 7.3. The nearest sensor is 301975 ("O23", 0.44 km; A/B check passed, 8.8 and 15.2 µg/m³, 53 % < 61 %), but sensors less than 0.05 km apart count as equally near and the newer reading wins, so O18 was chosen.
+
+**Synoptic:** one station in range, D7355 (CWOP). It reports temperature and humidity, not rain.
+
+### Still unknown
+
+- PM10: no AirNow monitor within 2 miles reports it (PurpleAir PM10 is not used).
+- Ozone: no AirNow monitor within 2 miles reports it.
+- Rain: D7355 does not report `precip_accum_one_hour`, so the "no open while raining" rule cannot act at SEAS with this station.
+
+The advice therefore rests on PM2.5 and NO₂ (Kenmore Sq) and temperature and humidity (D7355).
 
 ## Still to do
 
 - Screens (touchscreen and phone): Jessy.
-- Keys on the Pi (AirNow, PurpleAir, Synoptic), then a live check of which monitor, sensor and station are used for SEAS, recorded here.
+- Keys on the Pi (AirNow, PurpleAir, Synoptic). The live check above was run from a cloud session; repeat it once on the Pi.
+- Rain at SEAS: no station within 2 miles reports it (see Live check).
 - Calibration in a real room: how often "check for an open window" appears when no window was opened.
