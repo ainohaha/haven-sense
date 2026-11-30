@@ -33,8 +33,8 @@ const char* WIFI_PASS = "havenhub123";
 const char* HUB_HOST  = "haven";                             // the Pi's hostname: found as haven.local
 const char* HUB_IP    = "10.42.0.1";                         // the Pi on HavenHub is always 10.42.0.1 (set "" to find it as haven.local)
 const uint16_t HUB_PORT = 5000;
-const char* DEVICE_ID = "aqi-kids";                          // unique per board
-const char* ROOM_ID   = "kids_bedroom";                      // must match a room id in haven_hub.py
+const char* DEVICE_ID = "aqi-kitchen";                        // unique per board
+const char* ROOM_ID   = "kitchen";                           // must match a room id in haven_hub.py
 const uint32_t POST_INTERVAL_MS = 2000;
 // Room light. Set a pin to -1 if that leg is not wired (without blue, no window colours).
 const int PIN_LED_R  = D6;

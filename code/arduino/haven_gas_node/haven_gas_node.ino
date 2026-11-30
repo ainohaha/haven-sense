@@ -58,8 +58,8 @@ const char* WIFI_PASS = "havenhub123";
 const char* HUB_HOST  = "haven";                             // the Pi's hostname: found as haven.local
 const char* HUB_IP    = "10.42.0.1";                         // the Pi on HavenHub is always 10.42.0.1 (set "" to find it as haven.local)
 const uint16_t HUB_PORT = 5000;
-const char* DEVICE_ID = "node-kids";                          // unique per board
-const char* ROOM_ID   = "kids_bedroom";                       // must match a room id in haven_hub.py
+const char* DEVICE_ID = "node-kitchen";                        // unique per board
+const char* ROOM_ID   = "kitchen";                            // must match a room id in haven_hub.py
 
 // Pins
 const int PIN_CH4    = D0;    // set to -1 if the methane sensor is not wired (a floating pin false-alarms)

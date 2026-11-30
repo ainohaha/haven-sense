@@ -79,3 +79,22 @@ def test_a_refusal_says_why(tmp_path, monkeypatch):
     monkeypatch.setattr(haven_hub, "CLOUD", c)
     r = haven_hub.app.test_client().post("/api/pair", environ_base={"REMOTE_ADDR": "127.0.0.1"})
     assert r.status_code == 502 and "schema.sql" in r.get_json()["error"]
+
+
+def test_moving_the_kit_to_the_kitchen(tmp_path, monkeypatch):
+    """Boards renamed node-kitchen / aqi-kitchen join the kitchen on their first post; the old names,
+    once retired (removed) in settings, no longer count for the kid's bedroom."""
+    import time
+    monkeypatch.setenv("HAVEN_SETTINGS", str(tmp_path / "s.json"))
+    monkeypatch.setenv("HAVEN_HISTORY", str(tmp_path / "h.sqlite"))
+    import haven_hub
+    c = haven_hub.app.test_client()
+    post = lambda dev, room, kind, m: c.post("/api/ingest", json={"device": dev, "room": room, "kind": kind, "metrics": m})
+    post("aqi-kids", "kids_bedroom", "aqi", {"co2": 600})
+    haven_hub.SETTINGS["devices"]["aqi-kids"]["removed"] = time.time()      # what the Pi step does
+    haven_hub.DEVICES.pop("aqi-kids", None)                                   # as after the restart
+    post("aqi-kitchen", "kitchen", "aqi", {"co2": 700})
+    assert haven_hub.SETTINGS["devices"]["aqi-kitchen"]["room"] == "kitchen"
+    now = time.time()
+    assert haven_hub.room_state("kitchen", now)["level"] != "no_device"
+    assert haven_hub.room_state("kids_bedroom", now)["level"] == "no_device"
