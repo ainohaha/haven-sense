@@ -37,7 +37,7 @@ def test_only_the_hash_leaves_the_hub(tmp_path):
     (method, path, body), = c.rest.calls
     assert (method, path) == ("POST", "home_pair_codes")
     assert body["code_hash"] == hashlib.sha256(raw.encode()).hexdigest() and raw not in str(body)
-    assert body["home_id"] == "home-1" and body["expires_at"].startswith("1970-01-01T00:26:40")   # 1000 + 600 s
+    assert body["home_id"] == "home-1" and "expires_at" not in body      # the database's clock sets it
     assert p["url"] == f"https://haven.example/#pair={raw}" and p["expires"] == 1600.0
 
 

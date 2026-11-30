@@ -197,12 +197,15 @@ grant execute on function public.haven_history(uuid, text, text, timestamptz, ti
 create table if not exists public.home_pair_codes (
   code_hash text primary key,
   home_id uuid not null references public.homes on delete cascade,
-  expires_at timestamptz not null,
+  expires_at timestamptz not null default now() + interval '10 minutes',
   used_at timestamptz,
   used_by uuid references auth.users on delete set null,
   created_at timestamptz not null default now()
 );
 alter table public.home_pair_codes enable row level security;   -- no policies: the hub (service key) and haven_pair() only
+-- The expiry is set by the database clock, not the hub's: a Pi whose clock is wrong (no internet
+-- since boot) would otherwise make codes that are already expired, or last for days
+alter table public.home_pair_codes alter column expires_at set default now() + interval '10 minutes';
 
 -- Codes are typed as shown ("ABCD-EFGH") or come from the QR; spaces, dashes and case do not matter
 create or replace function public.haven_pair(code text) returns uuid

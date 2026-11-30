@@ -217,8 +217,9 @@ class Cloud:
         code to haven_pair() (schema.sql), which joins it to this home. Raises when offline."""
         code = "".join(secrets.choice(PAIR_ALPHABET) for _ in range(PAIR_LEN))
         expires = self.clock() + PAIR_CODE_S
-        self.rest.call("POST", "home_pair_codes",
-                       {"code_hash": code_hash(code), "home_id": self.home, "expires_at": iso(expires)})
+        # no expires_at: the database sets it (now() + 10 min) from its own clock, as the Pi's clock
+        # may be wrong; `expires` here only drives the countdown on the hub's screen
+        self.rest.call("POST", "home_pair_codes", {"code_hash": code_hash(code), "home_id": self.home})
         shown = f"{code[:4]}-{code[4:]}"
         url = f"{self.phone_url}/#pair={code}" if self.phone_url else None
         return dict(code=shown, url=url, expires=expires)
