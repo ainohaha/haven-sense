@@ -1,4 +1,4 @@
-import type { CSSProperties, ReactNode } from 'react'
+import { useEffect, useState, type CSSProperties, type ReactNode } from 'react'
 import type { HubRoom, Safety } from '../hub'
 import { Icon, RoomIcon } from '../kiosk/ui'
 
@@ -77,10 +77,22 @@ export function TabPage({ tab, onNav, children, className = '' }: { tab: Tab; on
   return (
     <div className="flex h-full flex-col">
       <StatusBar />
-      <main className={`min-h-0 flex-1 overflow-y-auto overscroll-contain ${className}`}>{children}</main>
+      <main className={`min-h-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain ${className}`}>{children}</main>
       <TabBar active={tab} onNav={onNav} />
     </div>
   )
+}
+
+/** The app's width on this phone (the shell is at most 480 px wide), kept up to date on rotation */
+export function useScreenWidth() {
+  const get = () => Math.min(window.innerWidth, 480)
+  const [w, setW] = useState(get)
+  useEffect(() => {
+    const on = () => setW(get())
+    window.addEventListener('resize', on)
+    return () => window.removeEventListener('resize', on)
+  }, [])
+  return w
 }
 
 // ---------------------------------------------------------------- Dial (Figma "Dial", 295 x 294)

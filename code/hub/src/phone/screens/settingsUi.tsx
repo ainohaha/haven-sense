@@ -38,7 +38,7 @@ export function Sheet({ title, onClose, children }: { title: string; onClose: ()
             <Icon name="x" size={18} />
           </button>
         </div>
-        <div className="overflow-y-auto px-5 pt-2" style={{ paddingBottom: 'max(env(safe-area-inset-bottom), 20px)' }}>
+        <div className="overflow-x-hidden overflow-y-auto px-5 pt-2" style={{ paddingBottom: 'max(env(safe-area-inset-bottom), 20px)' }}>
           {children}
         </div>
       </div>

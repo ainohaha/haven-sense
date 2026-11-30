@@ -50,7 +50,7 @@ function LiftBird({ go, back, demo, route, room }: PhoneProps & { route: LeakRou
         <IconButton icon="x" label="Close" onClick={() => { backOnNest(); back() }} />
         <p className="text-[12.5px] leading-4 text-muted">Step 1 of 2</p>
       </div>
-      <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
+      <div className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain">
         <div className="flex min-h-full flex-col items-center justify-center gap-[60px] px-6 pt-3 pb-2">
           <div className="flex w-full flex-col items-center gap-10">
             <div className="flex flex-col items-center gap-[10px] text-center">
