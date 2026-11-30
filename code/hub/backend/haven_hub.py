@@ -169,7 +169,10 @@ METRICS = {
 }
 
 # Values the SEN6x uses to mean "not available yet"
-INVALID_AT_OR_ABOVE = {"pm25": 6553.0, "pm10": 6553.0, "voc": 3276.0, "nox": 3276.0, "co2": 65535, "rh": 327.0}
+# The SEN6x's "no value yet" codes (0xFFFF / 0x7FFF scaled), e.g. its first answer after a start:
+# never a measurement, so stored and shown as missing
+INVALID_AT_OR_ABOVE = {"pm1": 6553.0, "pm25": 6553.0, "pm4": 6553.0, "pm10": 6553.0, "voc": 3276.0,
+                       "nox": 3276.0, "co2": 65535, "rh": 327.0, "temp": 163.0}
 PM_SMOOTHING = 0.2      # exponential smoothing on PM2.5 and PM10 (the AQI itself is a 24 h average)
 
 

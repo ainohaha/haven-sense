@@ -211,6 +211,16 @@ void loop() {
     ok = (err == NO_ERROR);
     if (ok) {
       readFailures = 0;
+      // The SEN6x answers 0xFFFF / 0x7FFF ("no value yet", e.g. right after a start); after
+      // scaling these look like readings (PM 6553.5, RH 327.7, temp 163.8, VOC/NOx 3276.7)
+      if (pm1 >= 6553.0f) pm1 = NAN;
+      if (pm25 >= 6553.0f) pm25 = NAN;
+      if (pm4 >= 6553.0f) pm4 = NAN;
+      if (pm10 >= 6553.0f) pm10 = NAN;
+      if (rh >= 327.0f) rh = NAN;
+      if (temp >= 163.0f) temp = NAN;
+      if (voc >= 3276.0f) voc = NAN;
+      if (nox >= 3276.0f) nox = NAN;
     } else if (++readFailures >= 3) {
       sensorRunning = false;  // re-initialise on the next cycle
       readFailures = 0;

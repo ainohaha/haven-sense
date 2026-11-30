@@ -530,3 +530,17 @@ def test_gas_node_led_gets_the_window_advice(tmp_path, monkeypatch):
     r = c.post("/api/ingest", json={"device": "aqi-kids", "room": "kids_bedroom", "kind": "aqi",
                                     "metrics": {"co2": 600}}).get_json()
     assert r["win"] == 2 and r["alarm"] in (0, 1, 2)
+
+
+def test_sen6x_no_value_codes_are_missing_not_readings(tmp_path, monkeypatch):
+    """The SEN6x's first answer after a start is all "no value yet" codes; none may reach the history
+    or the window inference (a 163.8 degree room would look like a heat event)."""
+    monkeypatch.setenv("HAVEN_SETTINGS", str(tmp_path / "s.json"))
+    monkeypatch.setenv("HAVEN_HISTORY", str(tmp_path / "h.sqlite"))
+    import haven_hub
+    first = {"pm1": 6553.5, "pm25": 6553.5, "pm4": 6553.5, "pm10": 6553.5, "rh": 327.7,
+             "temp": 163.8, "voc": 3277, "nox": 3277, "co2": None}
+    assert all(v is None for v in haven_hub.clean_metrics(first).values())
+    real = {"pm1": 3.1, "pm25": 4.2, "pm4": 4.5, "pm10": 4.6, "rh": 34.2, "temp": 27.1,
+            "voc": 100, "nox": 1, "co2": 646}
+    assert haven_hub.clean_metrics(real) == real

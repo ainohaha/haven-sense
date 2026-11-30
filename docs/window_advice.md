@@ -80,7 +80,7 @@ Tested on a laptop by `code/arduino/tests/test_led_state.py`; the hub side by `t
 
 ## Tests
 
-`code/hub/backend/test_window.py`, 38 tests, all passing with the same noise every run.
+`code/hub/backend/test_window.py`, 39 tests, all passing with the same noise every run.
 
 | Area | Tests |
 |---|---|
