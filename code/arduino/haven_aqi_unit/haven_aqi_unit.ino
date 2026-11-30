@@ -1,7 +1,7 @@
 // =====================================================================
 // Haven nest (air-quality unit): XIAO ESP32-S3 + Sensirion SEN6x (Adafruit breakout)
 // Reads the SEN6x every 2 s and POSTs JSON to the Pi hub. Drives the room light (RGB LED) from
-// the hub's reply: {"alarm": 0|1|2, "win": 0|1|2, ...} for this room. Colours: led_state.h
+// the hub's reply: {"alarm": 0|1|2, "light": 0|1|2, "win": 0|1|2, ...} for this room. Colours: led_state.h
 //
 // Arduino IDE settings
 //   Board: XIAO_ESP32S3 (arduino-esp32 core 3.x)
@@ -98,7 +98,10 @@ int replyInt(const String& resp, const char* key, int def) {
 void readReply(const String& resp) {
   int lvl = replyInt(resp, "\"alarm\"", -1);
   if (lvl < 0 || lvl > 2) return;            // not a hub reply: keep the light as it was
-  hubLevel = lvl;
+  // "light": the worst sensor in the room as it is (any reading at its danger level = red). The
+  // room's "alarm" is capped at attention for one signal (siren rule); an older hub sends no "light".
+  int light = replyInt(resp, "\"light\"", -1);
+  hubLevel = (light >= 0 && light <= 2 && light > lvl) ? light : lvl;
   int w = replyInt(resp, "\"win\"", 0);       // an older hub sends no "win"
   hubWindow = (w == 1 || w == 2) ? w : 0;
   lastHubOk = millis() ? millis() : 1;

@@ -67,12 +67,14 @@ The room light (two RGB modules) is wired to the nest, the air-quality unit's XI
 
 | State | Light |
 |---|---|
-| Danger | red |
-| Attention | amber |
+| Any sensor in the room at its danger level (CO2, PM2.5, VOC, CO, methane...), or GET OUT | red |
+| Any sensor at its attention level (and none at danger) | amber |
 | Clear, open a window | blue |
 | Clear, close the window | purple |
 | Clear, otherwise | green |
 | Hub not reachable for 15 s | green with a short dark blink every 2 s |
+
+The light uses the hub's `"light"` level: the worst sensor in the room as it is. The room's `"alarm"` (the siren and the hub's GET OUT screen) keeps the rule that one signal on its own is never GET OUT, so a single reading at its danger level is red on the light but "Needs attention" on the hub. A nest with an older hub, which sends no `"light"`, falls back to `"alarm"`.
 
 The nest has no gas sensors, so without the hub it does not know the room's state. The team chose the blinking green for that case (same pattern as the bird's fallback); it is a "no hub" signal, not a verified all-clear. The bird keeps its own alarm and sound without the hub. The bird has no LED fitted (its LED pins are set to -1).
 

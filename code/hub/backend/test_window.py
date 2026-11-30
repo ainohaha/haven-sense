@@ -546,3 +546,23 @@ def test_sen6x_no_value_codes_are_missing_not_readings(tmp_path, monkeypatch):
     real = {"pm1": 3.1, "pm25": 4.2, "pm4": 4.5, "pm10": 4.6, "rh": 34.2, "temp": 27.1,
             "voc": 100, "nox": 1, "co2": 646}
     assert haven_hub.clean_metrics(real) == real
+
+
+def test_room_light_is_red_at_any_danger_reading(tmp_path, monkeypatch):
+    """A single AQI reading at its danger level turns the room light red ("light": 2), while the
+    room's alarm stays at attention (one signal on its own is never GET OUT for the siren)."""
+    monkeypatch.setenv("HAVEN_SETTINGS", str(tmp_path / "s.json"))
+    monkeypatch.setenv("HAVEN_HISTORY", str(tmp_path / "h.sqlite"))
+    import haven_hub
+    c = haven_hub.app.test_client()
+    post = lambda m: c.post("/api/ingest", json={"device": "aqi-kids", "room": "kids_bedroom", "kind": "aqi",
+                                                 "metrics": m}).get_json()
+    d = haven_hub.METRICS["co2"]["danger"]
+    r = post({"co2": d + 100})
+    assert r["light"] == 2 and r["alarm"] == 1
+    r = post({"co2": haven_hub.METRICS["co2"]["attention"] + 50})
+    assert r["light"] == 1 and r["alarm"] == 1
+    r = post({"co2": 450})
+    assert r["light"] == 0 and r["alarm"] == 0
+    r = post({"pm25": 60.0})          # PM2.5 danger 55.5 µg/m³ (smoothed from the first reading)
+    assert r["light"] == 2
