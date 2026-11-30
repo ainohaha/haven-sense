@@ -3,8 +3,8 @@
 //   CO   : DFRobot SEN0466 (I2C 0x74) on D4/D5
 //   CH4  : DFRobot SEN0565 analog on D0
 //   Amp  : MAX98357 I2S  BCLK D10, LRC D9, DIN D8
-//   LED  : RGB common cathode R D6, G D3, B D1 (or single red LED on D6). A second module for
-//          more light: R D2, G D7, B shared on D1 (or all four pins shared). Colours: led_state.h
+//   LED  : none fitted on the bird (the room light is on the nest: haven_aqi_unit). To fit one:
+//          RGB common cathode R D6, G D3, B D1 (or single red LED on D6), and set the pins below.
 //   Cam  : onboard OV camera, grayscale MJPEG at http://<node-ip>:81/stream
 //
 // Gas plume detection (BOS, background-oriented schlieren)
@@ -20,10 +20,8 @@
 //
 // Data flow
 //   Every 2 s the node POSTs readings to the hub. The hub replies with
-//   {"alarm": 0|1|2, "hush_s": N, "vol": 0-100, "quiet": bool, "win": 0|1|2} for this room (0 clear,
-//   1 attention, 2 danger; hush_s > 0 = someone dismissed the alarm: stay quiet that long, LED still
-//   on; win = the hub's window advice: 1 open a window (LED blue), 2 close it (LED purple), shown
-//   only while the room is clear).
+//   {"alarm": 0|1|2, "hush_s": N, "vol": 0-100, "quiet": bool} for this room (0 clear, 1 attention, 2 danger;
+//   hush_s > 0 = someone dismissed the alarm: stay quiet that long, LED still on).
 //   Danger needs both a plume on camera and CO or CH4 at attention or worse; either
 //   alone is attention. Exception: sustained CO (exposure score, see CO_DOSE_*) is
 //   danger on its own. The node applies the same rules locally. Output level =
@@ -50,7 +48,6 @@
 #include "esp_camera.h"
 #include "esp_http_server.h"
 #include "img_converters.h"
-#include "led_state.h"
 #include "DFRobot_MultiGasSensor.h"
 #include "bos_node.h"          // the node's own plume detector (fallback)
 #include "canary_audio.h"      // the alarm sounds (generated)
@@ -72,15 +69,10 @@ const int PIN_DIN    = D8;
 const int PIN_LRC    = D9;
 const int PIN_BCLK   = D10;
 const int PIN_AMP_SD = -1;    // set to D7 only if SD is wired AND your amp board has an SD pull-up
-const int PIN_LED_R  = D6;
-const int PIN_LED_G  = D3;    // set to -1 for a single red LED
-const int PIN_LED_B  = D1;    // set to -1 for a single red LED
+const int PIN_LED_R  = -1;    // no LED on the bird; D6 to fit one
+const int PIN_LED_G  = -1;    // D3 (keep -1 for a single red LED)
+const int PIN_LED_B  = -1;    // D1 (keep -1 for a single red LED)
 const bool LED_COMMON_ANODE = false;
-// Second RGB module (more light, same colours): the only free pins are D2 and D7, so its blue
-// shares D1 with the first module. Set both to -1 if it is not fitted or shares all four pins.
-// D7 is also PIN_AMP_SD's optional pin: use one or the other.
-const int PIN_LED2_R = D2;
-const int PIN_LED2_G = D7;
 
 // Methane front end: 1.0 for Option B (3.3 V, direct).
 // For Option A (5 V + 100k/150k divider) use 250.0f / 150.0f.
@@ -157,7 +149,6 @@ volatile bool coSustained = false;
 
 // Alarm state
 volatile int hubLevel = 0;
-volatile int hubWindow = 0;           // window advice from the hub: 0 none, 1 open, 2 close
 volatile int gasLevel = 0;            // CO / CH4 against the local thresholds
 volatile bool plumeLocal = false;     // BOS on the node (fallback only)
 volatile bool localMode = false;      // true while the node detects plumes itself
@@ -222,14 +213,9 @@ void ledPin(int pin, bool on) {
 void setLed(int level, bool blinkOff) {
   bool rgb = (PIN_LED_G >= 0);
   if (rgb) {
-    // Window colours need the blue leg; without it, never show them (purple would look like red)
-    int win = (PIN_LED_B >= 0) ? (int)hubWindow : 0;
-    LedRGB c = ledColour(level, win, hubAlive() && !localMode, blinkOff);
-    ledPin(PIN_LED_R, c.r);
-    ledPin(PIN_LED_G, c.g);
-    ledPin(PIN_LED_B, c.b);              // also the second module's blue
-    ledPin(PIN_LED2_R, c.r);
-    ledPin(PIN_LED2_G, c.g);
+    ledPin(PIN_LED_R, level >= 1);                  // attention: red + green = amber
+    ledPin(PIN_LED_G, level <= 1 && !blinkOff);     // clear: green
+    ledPin(PIN_LED_B, false);
   } else {
     ledPin(PIN_LED_R, level >= 1);                  // single LED: on for attention or danger
   }
@@ -699,14 +685,6 @@ void postToHub() {
         hushUntil = 0;                    // hub cancelled or the hush ran out
       }
     }
-    int w = resp.indexOf("\"win\"");
-    if (w >= 0) {
-      int colon = resp.indexOf(':', w);
-      int adv = colon >= 0 ? resp.substring(colon + 1).toInt() : 0;
-      hubWindow = (adv == 1 || adv == 2) ? adv : 0;
-    } else {
-      hubWindow = 0;                      // an older hub: no window advice
-    }
     int v = resp.indexOf("\"vol\"");
     if (v >= 0) {
       int colon = resp.indexOf(':', v);
@@ -744,7 +722,7 @@ void setup() {
                 rr == ESP_RST_PANIC    ? " (CRASH)" : "");
 
   // LED
-  for (int p : {PIN_LED_R, PIN_LED_G, PIN_LED_B, PIN_LED2_R, PIN_LED2_G}) if (p >= 0) pinMode(p, OUTPUT);
+  for (int p : {PIN_LED_R, PIN_LED_G, PIN_LED_B}) if (p >= 0) pinMode(p, OUTPUT);
   setLed(0, false);
   ampEnable(false);
 

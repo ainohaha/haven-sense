@@ -61,23 +61,26 @@ Checked by running the PR's tests (10 pass) and four extra probes on its code.
 | `close` | Close the window | A window marked open, and outdoor air is poor, pollution is coming in from outside, or the radar shows rain (unless the room is at the danger level) |
 | `none` | (nothing) | Anything else, any gas alarm, or no outdoor air measured within 2 miles |
 
-## Gas node LED (2026-11-30)
+## Room light on the nest (2026-11-30)
 
-The hub's reply to each gas node now carries `"win"`: 1 for "open a window" (or "for 10 min"), 2 for "close the window", 0 otherwise. The node's RGB LED (R D6, G D3, B D1; a second module for more light on R D2, G D7, blue shared on D1) shows it only while the room is clear and the hub is reachable; alarms always win (`code/arduino/haven_gas_node/led_state.h`):
+The room light (two RGB modules) is wired to the nest, the air-quality unit's XIAO on the breadboard, not to the bird (the gas node with the camera, CO and methane). The hub's reply to every registered device in a room carries the room's `"alarm"` (0 clear, 1 attention, 2 danger) and `"win"`: 1 for "open a window" (or "for 10 min"), 2 for "close the window", 0 otherwise. The nest (`code/arduino/haven_aqi_unit/`) shows them on R D6, G D3, B D1, with the second module on R D2, G D7 and blue shared on D1. Alarms always win; a window colour is shown only while the room is clear and the hub is reachable (`code/arduino/haven_aqi_unit/led_state.h`):
 
-| State | LED |
+| State | Light |
 |---|---|
 | Danger | red |
 | Attention | amber |
 | Clear, open a window | blue |
 | Clear, close the window | purple |
-| Clear, otherwise, or hub not reachable | green (blinks off in fallback) |
+| Clear, otherwise | green |
+| Hub not reachable for 15 s | green with a short dark blink every 2 s |
 
-Tested on a laptop by `code/arduino/tests/test_led_state.py`; the hub side by `test_gas_node_led_gets_the_window_advice`.
+The nest has no gas sensors, so without the hub it does not know the room's state. The team chose the blinking green for that case (same pattern as the bird's fallback); it is a "no hub" signal, not a verified all-clear. The bird keeps its own alarm and sound without the hub. The bird has no LED fitted (its LED pins are set to -1).
+
+Tested on a laptop by `code/arduino/tests/test_led_state.py`; the hub side by `test_gas_node_led_gets_the_window_advice` (gas node and nest replies).
 
 ## Tests
 
-`code/hub/backend/test_window.py`, 37 tests, all passing with the same noise every run.
+`code/hub/backend/test_window.py`, 38 tests, all passing with the same noise every run.
 
 | Area | Tests |
 |---|---|

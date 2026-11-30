@@ -525,3 +525,8 @@ def test_gas_node_led_gets_the_window_advice(tmp_path, monkeypatch):
     c = haven_hub.app.test_client()
     r = c.post("/api/ingest", json={"device": "node-new", "room": "kitchen", "kind": "gas", "metrics": {}}).get_json()
     assert r["win"] == 0                                              # a bird not added yet: no advice
+    # The room light is on the nest (the air-quality unit): its reply carries the same advice
+    monkeypatch.setattr(haven_hub.WINDOW, "room", lambda r: {"advice": "close"})
+    r = c.post("/api/ingest", json={"device": "aqi-kids", "room": "kids_bedroom", "kind": "aqi",
+                                    "metrics": {"co2": 600}}).get_json()
+    assert r["win"] == 2 and r["alarm"] in (0, 1, 2)

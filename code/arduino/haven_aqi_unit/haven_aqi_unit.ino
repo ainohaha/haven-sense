@@ -1,12 +1,17 @@
 // =====================================================================
-// Haven air-quality unit: XIAO ESP32-S3 + Sensirion SEN6x (Adafruit breakout)
-// Reads the SEN6x every 2 s and POSTs JSON to the Pi hub.
+// Haven nest (air-quality unit): XIAO ESP32-S3 + Sensirion SEN6x (Adafruit breakout)
+// Reads the SEN6x every 2 s and POSTs JSON to the Pi hub. Drives the room light (RGB LED) from
+// the hub's reply: {"alarm": 0|1|2, "win": 0|1|2, ...} for this room. Colours: led_state.h
 //
 // Arduino IDE settings
 //   Board: XIAO_ESP32S3 (arduino-esp32 core 3.x)
 //   Tools > USB CDC On Boot: Enabled
 // Library: "Sensirion I2C SEN66" (Library Manager, click "Install all")
 // Wiring: VIN -> 3V3, GND -> GND, SDA -> D4, SCL -> D5
+// Room light (RGB modules, common cathode, "-" to GND):
+//   first module   R -> D6, G -> D3, B -> D1
+//   second module  R -> D2, G -> D7, B -> D1 (shared with the first)
+// Sketch folder: haven_aqi_unit/ with haven_aqi_unit.ino and led_state.h
 // =====================================================================
 
 #include <Arduino.h>
@@ -15,6 +20,7 @@
 #include <ESPmDNS.h>
 #include <Wire.h>
 #include <SensirionI2cSen66.h>
+#include "led_state.h"
 
 #ifdef NO_ERROR
 #undef NO_ERROR
@@ -30,6 +36,14 @@ const uint16_t HUB_PORT = 5000;
 const char* DEVICE_ID = "aqi-kids";                          // unique per board
 const char* ROOM_ID   = "kids_bedroom";                      // must match a room id in haven_hub.py
 const uint32_t POST_INTERVAL_MS = 2000;
+// Room light. Set a pin to -1 if that leg is not wired (without blue, no window colours).
+const int PIN_LED_R  = D6;
+const int PIN_LED_G  = D3;
+const int PIN_LED_B  = D1;    // both modules' blue
+const int PIN_LED2_R = D2;    // second module; -1 if not fitted
+const int PIN_LED2_G = D7;
+const bool LED_COMMON_ANODE = false;
+const uint32_t HUB_TIMEOUT_MS = 15000;   // no answer this long: light blinks green (no hub)
 // ----------------------------------------------------
 
 SensirionI2cSen66 sensor;
@@ -37,6 +51,51 @@ bool sensorRunning = false;
 int readFailures = 0;
 uint32_t lastPost = 0;
 uint32_t lastWifiTry = 0;
+
+// The room's state from the hub's last reply
+int hubLevel = 0;            // 0 clear, 1 attention, 2 danger
+int hubWindow = 0;           // 0 none, 1 open a window, 2 close the window
+uint32_t lastHubOk = 0;      // millis() of the last good reply (0 = never)
+
+bool hubAlive() {
+  return lastHubOk != 0 && (millis() - lastHubOk) < HUB_TIMEOUT_MS;
+}
+
+void ledPin(int pin, bool on) {
+  if (pin < 0) return;
+  digitalWrite(pin, (on ^ LED_COMMON_ANODE) ? HIGH : LOW);
+}
+
+// Without the hub the nest knows nothing about the room: level 0, green with a short dark blink
+// every 2 s (the same pattern as the bird's fallback).
+void updateLed() {
+  bool ok = hubAlive();
+  bool blinkOff = !ok && (millis() % 2000) < 100;
+  int win = (PIN_LED_B >= 0) ? hubWindow : 0;   // purple would look red without the blue leg
+  LedRGB c = ledColour(ok ? hubLevel : 0, win, ok, blinkOff);
+  ledPin(PIN_LED_R, c.r);
+  ledPin(PIN_LED_G, c.g);
+  ledPin(PIN_LED_B, c.b);
+  ledPin(PIN_LED2_R, c.r);
+  ledPin(PIN_LED2_G, c.g);
+}
+
+// Reads "key": <int> from the hub's JSON reply; def when the key is missing.
+int replyInt(const String& resp, const char* key, int def) {
+  int k = resp.indexOf(key);
+  if (k < 0) return def;
+  int colon = resp.indexOf(':', k);
+  return colon >= 0 ? resp.substring(colon + 1).toInt() : def;
+}
+
+void readReply(const String& resp) {
+  int lvl = replyInt(resp, "\"alarm\"", -1);
+  if (lvl < 0 || lvl > 2) return;            // not a hub reply: keep the light as it was
+  hubLevel = lvl;
+  int w = replyInt(resp, "\"win\"", 0);       // an older hub sends no "win"
+  hubWindow = (w == 1 || w == 2) ? w : 0;
+  lastHubOk = millis() ? millis() : 1;
+}
 
 // Writes a float as JSON (null when invalid)
 // Finds the Pi on whatever network it is on: asks for <HUB_HOST>.local (mDNS),
@@ -118,6 +177,9 @@ void setup() {
   uint32_t t0 = millis();
   while (!Serial && millis() - t0 < 3000) delay(10);
 
+  for (int p : {PIN_LED_R, PIN_LED_G, PIN_LED_B, PIN_LED2_R, PIN_LED2_G}) if (p >= 0) pinMode(p, OUTPUT);
+  updateLed();
+
   Wire.begin(D4, D5);
   sensor.begin(Wire, SEN66_I2C_ADDR_6B);
   sensorRunning = startSensor();
@@ -128,6 +190,7 @@ void setup() {
 }
 
 void loop() {
+  updateLed();
   ensureWifi();
 
   if (millis() - lastPost < POST_INTERVAL_MS) {
@@ -187,6 +250,7 @@ void loop() {
   http.begin(hubUrl);
   http.addHeader("Content-Type", "application/json");
   int code = http.POST((uint8_t*)body, strlen(body));
+  if (code == 200) readReply(http.getString());
   hubPostResult(code);
   http.end();
 }

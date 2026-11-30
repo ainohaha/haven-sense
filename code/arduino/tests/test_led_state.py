@@ -1,4 +1,4 @@
-"""The gas node's LED colour rule (haven_gas_node/led_state.h), built for this computer.
+"""The nest's room-light colour rule (haven_aqi_unit/led_state.h), built for this computer.
 
   pytest test_led_state.py     (needs g++)
 """

@@ -1,8 +1,8 @@
-// Builds the gas node's LED colour rule (haven_gas_node/led_state.h) on a laptop.
+// Builds the nest's LED colour rule (haven_aqi_unit/led_state.h) on a laptop.
 //   g++ -std=c++17 -o led_state_host led_state_host.cpp
 // stdout: one line per case, "level win hubOk blinkOff -> r g b". Used by test_led_state.py.
 #include <cstdio>
-#include "../haven_gas_node/led_state.h"
+#include "../haven_aqi_unit/led_state.h"
 
 int main() {
   for (int level = 0; level <= 2; level++)
