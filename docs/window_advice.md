@@ -55,7 +55,7 @@ Checked by running the PR's tests (10 pass) and four extra probes on its code.
 | Advice | Message | When |
 |---|---|---|
 | `open` | Open a window | Indoor stuffy, fumes, humid or smoky; outdoor measured and cleaner; radar shows no rain (or the room is at the danger level) |
-| `open_brief` | Open a window for 10 min | Same, but below 5 °C or above 32 °C outside (Synoptic) |
+| `open_brief` | Open a window for 10 min | Same, but below 5 °C (41 °F) or above 32 °C (89.6 °F) outside (Synoptic) |
 | `keep_closed` | Keep windows closed | Indoor needs air but outdoor measured air is poor |
 | `check_window` | Airflow change: check for an open window | Sensors suggest an opening (not confirmed) |
 | `close` | Close the window | A window marked open, and outdoor air is poor, pollution is coming in from outside, or the radar shows rain (unless the room is at the danger level) |
@@ -91,6 +91,10 @@ The nest sends a reading as `"warming"` (the hub shows "Warming up" and keeps no
 | Any field | the unknown codes 0xFFFF / 0x7FFF (PM 6553.5, RH 327.67, T 163.835, VOC/NOx 3276.7, CO2 65535) are never readings; the hub drops them too | Table 34 |
 
 So for its first 6 h the NOx index is shown although it is not yet within Sensirion's specification. Not done yet: CO2 accuracy needs a forced recalibration or 2 days of operation with ~400 ppm air (Section 1.5.1), and the sensor's error flags (Read Device Status, Section 4.8.19) are not read.
+
+## Temperature units (2026-11-30)
+
+Temperatures are measured, stored, compared and kept in the audit trail in °C, as the sensors and Synoptic report them (each stored outdoor observation carries its unit). The hub shows them in °F: the room page's climate line and the advice reasons ("cold outside: 27 °F (Allston, 1.1 km, 2 PM)"), converted with F = C × 9/5 + 32. The phone app still shows °C.
 
 ## Tests
 

@@ -469,7 +469,15 @@ def describe(o, key):
     if ob is None:
         return None
     when = time.strftime("%I %p", time.localtime(ob["observed"])).lstrip("0") if ob.get("observed") else "?"
-    return f"{ob['value']:g} {UNIT_TEXT.get(key, ob.get('unit', ''))} ({ob.get('site') or ob.get('source')}, {ob.get('distance_km')} km, {when})"
+    if key == "temp":   # stored and compared in °C (as measured); shown in °F on the hub
+        shown = f"{c_to_f(ob['value']):.0f} °F"
+    else:
+        shown = f"{ob['value']:g} {UNIT_TEXT.get(key, ob.get('unit', ''))}"
+    return f"{shown} ({ob.get('site') or ob.get('source')}, {ob.get('distance_km')} km, {when})"
+
+
+def c_to_f(c):
+    return c * 9 / 5 + 32
 
 
 def sources(o):

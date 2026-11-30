@@ -99,6 +99,8 @@ def test_cold_outside_says_open_briefly(st):
     fill(st, "bedroom", lambda m: dict(co2=1300.0))
     r = run(advisor(st, ["bedroom"], obs={**CLEAN, "temp": ob(-3.0, "°C", "Synoptic", "Allston", 1.1)}))["bedroom"]
     assert r["advice"] == "open_brief" and r["text"] == "Open a window for 10 min"
+    # -3 °C as measured, shown in °F on the hub: 26.6 -> "27 °F"
+    assert any(x.startswith("cold outside: 27 °F (Allston, 1.1 km") for x in r["reasons"]), r["reasons"]
 
 
 def test_poor_outdoor_air_says_keep_closed(st):
