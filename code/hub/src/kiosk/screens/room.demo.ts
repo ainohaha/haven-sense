@@ -3,11 +3,11 @@ import type { Series } from '../api'
 import { FALLBACK_THRESHOLDS, meta } from './sensorMeta'
 
 // ?demo data for the Room and Sensor screens (the Figma frames' example data, no hub).
-//   Room 112:3204          ?demo=clear&screen=room&room=kids_bedroom
-//   Room offline 112:2720  ?demo=clear&screen=room&room=kids_bedroom&offline=1
+//   Room 112:3204          ?demo=clear&screen=room&room=kitchen
+//   Room offline 112:2720  ?demo=clear&screen=room&room=kitchen&offline=1
 //   Methane 6:339          ?demo=clear&screen=sensor&room=kitchen&metric=ch4_lel
-//   Stuffiness 6:454       ?demo=clear&screen=sensor&room=kids_bedroom&metric=co2
-//   Elevated 22:1406       ?demo=attention&screen=sensor&room=kids_bedroom&metric=co2
+//   Stuffiness 6:454       ?demo=clear&screen=sensor&room=kitchen&metric=co2
+//   Elevated 22:1406       ?demo=attention&screen=sensor&room=kitchen&metric=co2
 //   CO with a gap 22:1519  ?demo=clear&screen=sensor&room=utility_room&metric=co
 
 const params = new URLSearchParams(window.location.search)
@@ -92,13 +92,13 @@ function fixture(roomId: string, metric: string, room: HubRoom | undefined): Fix
     ]
     return { end: today(15, 38), hours: 1, keys: lel.map(([m, p]) => [min(m), p]), now: 0, tip: min(36.9) }
   }
-  if (roomId === 'kids_bedroom' && metric === 'co2' && level === 'attention') {
+  if (roomId === 'kitchen' && metric === 'co2' && level === 'attention') {
     return {
       end: today(4, 2), hours: 6, now: 1240,
       keys: [[6, 1048], [5.2, 1092], [4.47, 1140], [3.8, 1170], [3.02, 1200], [1.88, 1220], [1.06, 1240], [0.54, 1230], [0.25, 1226], [0, 1240]],
     }
   }
-  if (roomId === 'kids_bedroom' && metric === 'co2') {
+  if (roomId === 'kitchen' && metric === 'co2') {
     return {
       end: today(15, 38), hours: 24, now: 618,
       keys: [
