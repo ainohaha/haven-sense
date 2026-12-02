@@ -1,6 +1,5 @@
 import type { HubLink, HubRoom } from '../../hub'
-import { cardReading } from '../alerts'
-import { cardState, EmergencyButton, RoomCard, StatusRing } from '../parts'
+import { EmergencyButton, RoomCard, StatusRing } from '../parts'
 import { Icon, ringDate, useNow } from '../ui'
 
 // Home: All clear 9:525 · Needs attention 9:598 · Danger 9:671 · Two rooms 20:1387 ·
@@ -40,7 +39,7 @@ export function Home({
       />
       <div className={`absolute top-1/2 right-[59px] flex -translate-y-1/2 flex-col ${rooms.length > 4 ? 'gap-[14px]' : 'gap-[26px]'}`}>
         {rooms.map((r) => (
-          <RoomCard key={r.id} room={r} onClick={() => onRoom(r)} detail={cardState(r) === 'danger' || cardState(r) === 'attention' ? cardReading(r) : null} />
+          <RoomCard key={r.id} room={r} onClick={() => onRoom(r)} />
         ))}
         {!rooms.length && <p className="w-[295px] text-[15px] leading-5 text-muted">{link.connected ? 'No rooms yet. Add a bird from Birds.' : 'Waiting for the hub…'}</p>}
       </div>

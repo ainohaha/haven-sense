@@ -52,6 +52,11 @@ def test_quiver_arrows_on_a_plume():
     assert _overlay_run("plume") > 200
 
 
-@pytest.mark.parametrize("name", ["still", "walker", "lights"])
+def test_quiver_arrows_on_rising_warm_air():
+    """A flame's hot air is drawn like a BOS displacement field, even when not called gas."""
+    assert _overlay_run("warm_rising") > 200
+
+
+@pytest.mark.parametrize("name", ["still", "walker", "lights", "hand_wave", "shadow_drift", "bump"])
 def test_quiver_never_drawn_without_gas(name):
     assert _overlay_run(name) == 0

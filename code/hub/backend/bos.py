@@ -79,7 +79,7 @@ DEFAULTS = {
     "frozen_s": 30,           # change that never shimmers this long joins the reference
     "reref_interval_s": 600,  # full refresh when quiet this long
     # Overlay (dashboard only; never used for detection)
-    "quiver": True,           # arrows for the measured background shift around a possible plume
+    "quiver": True,           # arrows for the measured background shift (BOS displacement field)
     "quiver_gain": 40.0,      # arrow length on the 2x picture per pixel of shift (legend shows 1 px)
     "quiver_ring": 2,         # also draw blocks this many blocks around a cluster, if over half the threshold
 }
@@ -118,6 +118,7 @@ class BOSDetector:
         self.candidates = None        # blocks of clusters that look like gas (shown in the overlay)
         self.ratio_map = None
         self.vec = None               # block mean shift (x, y) in px, for the overlay arrows
+        self.active = None            # blocks over threshold this frame (not solid, not masked)
         if hasattr(self, "airflow"):
             self.airflow.reset()
         self.last = {"usable": 0, "active": 0, "cluster": 0, "max_ratio": 0.0, "disturbed": False,
@@ -314,6 +315,7 @@ class BOSDetector:
         fl_ratio = flick / self.flick_thr if had_prev else np.zeros_like(ratio)
         active = (ratio > 1.0) & usable & ~masked
         n_active = int(active.sum())
+        self.active = active if (not moving) else np.zeros_like(active)
         cluster, flicker, best = 0, 0.0, None
         candidates = np.zeros_like(active)
         if n_active:
@@ -403,17 +405,28 @@ class BOSDetector:
 
     # ---------------------------------------------------------------
     def _quiver(self, img, scale):
-        """Arrows for the measured background shift (BOS displacement), coloured blue to red by how far
-        over its own threshold each block is. Drawn only on and around clusters that look like gas, so a
+        """Arrows for the measured background shift (BOS displacement field), coloured blue to red by how
+        far over its own threshold each block is. Drawn on every cluster of at least min_cluster_blocks
+        blocks over threshold (hot air and drafts too, not only what the detector calls gas; the orange
+        shading marks that) and around it down to half the threshold. Solid objects are left out and a
         quiet scene stays clean. Length: quiver_gain px per pixel of shift; the legend arrow is 1 px."""
         p = self.p
-        if (self.phase != "run" or self.vec is None or self.ratio_map is None or self.candidates is None
-                or not self.candidates.any()):
+        if (self.phase != "run" or self.vec is None or self.ratio_map is None or self.active is None
+                or self.last.get("disturbed") or self.last.get("moving")):
+            return img
+        n, labels, stats, _ = cv2.connectedComponentsWithStats(self.active.astype(np.uint8), connectivity=8)
+        core = np.zeros_like(self.active)
+        for c in range(1, n):
+            if stats[c, cv2.CC_STAT_AREA] >= p["min_cluster_blocks"]:
+                core |= labels == c
+        if self.candidates is not None:
+            core |= self.candidates
+        if not core.any():
             return img
         r = int(p["quiver_ring"])
         k = np.ones((2 * r + 1, 2 * r + 1), np.uint8)
-        near = cv2.dilate(self.candidates.astype(np.uint8), k) > 0
-        show = (self.candidates | (near & (self.ratio_map > 0.5))) & self.usable
+        near = cv2.dilate(core.astype(np.uint8), k) > 0
+        show = (core | (near & (self.ratio_map > 0.5))) & self.usable
         if self.masked is not None:
             show &= ~self.masked
         bs = p["block_size"] * scale
@@ -446,7 +459,7 @@ class BOSDetector:
         clusters that are over threshold AND shimmer, shaded by how far over threshold they are.
         Normal flicker, drift and solid objects are never painted, so a quiet scene shows no
         orange at all. Red-orange while the alarm is on. Arrows (quiver): the measured shift of the
-        background in and around those clusters, blue (half the threshold) to red (10x or more)."""
+        background wherever a cluster is over threshold, blue (half the threshold) to red (10x or more)."""
         img = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR).astype(np.float32)
         if self.usable is not None and not self.usable.all():
             img[self._to_px(~self.usable, gray.shape) > 0] *= 0.3
