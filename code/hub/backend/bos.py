@@ -82,6 +82,8 @@ DEFAULTS = {
     "quiver": True,           # arrows for the measured background shift (BOS displacement field)
     "quiver_gain": 40.0,      # arrow length on the 2x picture per pixel of shift (legend shows 1 px)
     "quiver_ring": 2,         # also draw blocks this many blocks around a cluster, if over half the threshold
+    "quiver_coherence": 0.6,  # neighbours' shifts must agree (|sum| / sum of lengths, 3x3): refraction is
+                              # smooth, noise is not (synthetic gas and hot air: median 0.64-0.76; random 0.32)
 }
 
 
@@ -429,6 +431,18 @@ class BOSDetector:
         show = (core | (near & (self.ratio_map > 0.5))) & self.usable
         if self.masked is not None:
             show &= ~self.masked
+        # Only where a shift can be measured (texture) and agrees with its neighbours: a plain wall lit by
+        # a flickering flame gives brightness noise in every direction, not a displacement field
+        if self.textured is not None:
+            show &= self.textured
+        vx, vy = self.vec
+        k3 = np.ones((3, 3), np.float32)
+        sx = cv2.filter2D(vx.astype(np.float32), -1, k3, borderType=cv2.BORDER_CONSTANT)
+        sy = cv2.filter2D(vy.astype(np.float32), -1, k3, borderType=cv2.BORDER_CONSTANT)
+        sm = cv2.filter2D(np.hypot(vx, vy).astype(np.float32), -1, k3, borderType=cv2.BORDER_CONSTANT)
+        show &= np.hypot(sx, sy) >= p["quiver_coherence"] * np.maximum(sm, 1e-6)
+        if not show.any():
+            return img
         bs = p["block_size"] * scale
         gain = p["quiver_gain"]
         cap = 2.0 * bs
@@ -436,7 +450,6 @@ class BOSDetector:
         level = 0.92 * np.clip(np.log(np.maximum(self.ratio_map, 1e-6) / 0.5) / np.log(20.0), 0, 1)
         colours = cv2.applyColorMap((level * 255).astype(np.uint8).reshape(-1, 1), cv2.COLORMAP_JET).reshape(
             level.shape + (3,))
-        vx, vy = self.vec
         for by, bx in zip(*np.nonzero(show)):
             dx, dy = float(vx[by, bx]) * gain, float(vy[by, bx]) * gain
             n = (dx * dx + dy * dy) ** 0.5
