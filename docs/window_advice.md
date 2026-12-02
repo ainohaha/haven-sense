@@ -88,11 +88,11 @@ The nest sends a reading as `"warming"` (the hub shows "Warming up" and keeps no
 |---|---|---|
 | PM1, PM2.5, PM4, PM10 | warming for 30 s after measurement starts | Table 2: start-up time 30 s, "until a stable measurement is obtained" |
 | RH, temperature, CO2 | warming only while still unknown in those first 30 s (CO2 is unknown for up to 6 s) | Table 34 |
-| VOC index | warming for 1 h; after that, a value outside 1 to 500 is `null` | Table 4: range 1 to 500; within specification after < 1 h |
+| VOC index | shown once the rest is live (team choice); warming while outside 1 to 500 during the first 1 h, `null` after | Table 4: range 1 to 500; within specification after < 1 h |
 | NOx index | shown once the rest is live (team choice); warming while outside 1 to 500 during the first 6 h, `null` after | Table 4: range 1 to 500; within specification after < 6 h |
 | Any field | the unknown codes 0xFFFF / 0x7FFF (PM 6553.5, RH 327.67, T 163.835, VOC/NOx 3276.7, CO2 65535) are never readings; the hub drops them too | Table 34 |
 
-So for its first 6 h the NOx index is shown although it is not yet within Sensirion's specification. Not done yet: CO2 accuracy needs a forced recalibration or 2 days of operation with ~400 ppm air (Section 1.5.1), and the sensor's error flags (Read Device Status, Section 4.8.19) are not read.
+So for their first 1 h (VOC) and 6 h (NOx) the indices are shown although they are not yet within Sensirion's specification. Not done yet: CO2 accuracy needs a forced recalibration or 2 days of operation with ~400 ppm air (Section 1.5.1), and the sensor's error flags (Read Device Status, Section 4.8.19) are not read.
 
 ## Temperature units (2026-11-30)
 

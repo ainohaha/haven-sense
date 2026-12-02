@@ -45,10 +45,10 @@ const int PIN_LED2_G = D7;
 const bool LED_COMMON_ANODE = false;
 const uint32_t HUB_TIMEOUT_MS = 15000;   // no answer this long: light blinks green (no hub)
 // Start-up times from the SEN6x datasheet (v1.0, Oct 2026); readings before them are sent as
-// "warming", never as values. NOx is shown as soon as the rest is live (team choice), although
-// Table 4 gives < 6 h until it meets its specification.
+// "warming", never as values. VOC and NOx are shown as soon as the rest is live (team choice),
+// although Table 4 gives < 1 h (VOC) and < 6 h (NOx) until they meet their specification.
 const uint32_t PM_STARTUP_MS  = 30000UL;            // Table 2: 30 s until a stable PM measurement
-const uint32_t VOC_STARTUP_MS = 60UL * 60UL * 1000UL;   // Table 4: VOC Index in spec after < 1 h
+const uint32_t VOC_STARTUP_MS = 60UL * 60UL * 1000UL;   // Table 4: < 1 h (only for out-of-range)
 const uint32_t NOX_STARTUP_MS = 6UL * 60UL * 60UL * 1000UL;  // Table 4: < 6 h (only for out-of-range)
 // ----------------------------------------------------
 
@@ -254,7 +254,8 @@ void loop() {
   }
 
   // Start-up: PM until 30 s; anything still unknown in those 30 s (RH, T, CO2 take a few s) is
-  // warming too. VOC until 1 h. NOx once the rest is live, warming while outside 1-500.
+  // warming too. VOC and NOx once the rest is live, warming while outside 1-500 (VOC up to 1 h,
+  // NOx up to 6 h).
   uint32_t up = millis() - measStart;
   bool live = ok && up >= PM_STARTUP_MS;
   bool starting = ok && !live;
@@ -267,7 +268,7 @@ void loop() {
   fmtMetric(sRh, sizeof sRh, rh, 1, starting && isnan(rh));
   fmtMetric(sT, sizeof sT, temp, 1, starting && isnan(temp));
   fmtMetric(sCo2, sizeof sCo2, co2f, 0, starting && isnan(co2f));
-  bool vocWarm = ok && up < VOC_STARTUP_MS;
+  bool vocWarm = starting || (live && !indexValid(voc) && up < VOC_STARTUP_MS);
   fmtMetric(sVoc, sizeof sVoc, indexValid(voc) ? voc : NAN, 0, vocWarm);
   bool noxWarm = starting || (live && !indexValid(nox) && up < NOX_STARTUP_MS);
   fmtMetric(sNox, sizeof sNox, indexValid(nox) ? nox : NAN, 0, noxWarm);
