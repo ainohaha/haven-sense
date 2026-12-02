@@ -26,3 +26,32 @@ def test_scene_at_15fps(name):
     src = bos_replay.synthetic_source(name, fps=15.0)
     ok, out = bos_replay.score(src, bos_replay.run(src, {}))
     assert ok, f"{name} @15fps: {'; '.join(out['fails'])} ({out})"
+
+
+def _overlay_run(name, fps=10.0):
+    """Max number of overlay pixels the arrows changed in any frame of a scene."""
+    import cv2
+    import numpy as np
+    from bos import BOSDetector
+    src = bos_replay.synthetic_source(name, fps=fps)
+    det = BOSDetector({})
+    plain = BOSDetector({"quiver": False})
+    most = 0
+    for t, img in src.frames():
+        det.process(img, now=t)
+        plain.process(img, now=t)
+        a, b = det.overlay(img), plain.overlay(img)
+        # the legend is drawn only together with arrows; count coloured arrow pixels outside it
+        diff = np.abs(a.astype(int) - b.astype(int)).sum(axis=2) > 60
+        diff[:40, -110:] = False
+        most = max(most, int(diff.sum()))
+    return most
+
+
+def test_quiver_arrows_on_a_plume():
+    assert _overlay_run("plume") > 200
+
+
+@pytest.mark.parametrize("name", ["still", "walker", "lights"])
+def test_quiver_never_drawn_without_gas(name):
+    assert _overlay_run(name) == 0

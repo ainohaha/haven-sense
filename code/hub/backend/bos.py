@@ -78,6 +78,10 @@ DEFAULTS = {
     "static_occlusion_s": 15, # object that stays put this long joins the reference (its blocks only)
     "frozen_s": 30,           # change that never shimmers this long joins the reference
     "reref_interval_s": 600,  # full refresh when quiet this long
+    # Overlay (dashboard only; never used for detection)
+    "quiver": True,           # arrows for the measured background shift around a possible plume
+    "quiver_gain": 40.0,      # arrow length on the 2x picture per pixel of shift (legend shows 1 px)
+    "quiver_ring": 2,         # also draw blocks this many blocks around a cluster, if over half the threshold
 }
 
 
@@ -113,6 +117,7 @@ class BOSDetector:
         self.plume_blocks = None
         self.candidates = None        # blocks of clusters that look like gas (shown in the overlay)
         self.ratio_map = None
+        self.vec = None               # block mean shift (x, y) in px, for the overlay arrows
         if hasattr(self, "airflow"):
             self.airflow.reset()
         self.last = {"usable": 0, "active": 0, "cluster": 0, "max_ratio": 0.0, "disturbed": False,
@@ -252,6 +257,7 @@ class BOSDetector:
         else:
             flick = np.zeros_like(score)
         self.prev_flow, self.flow, self.mag = flow, flow, mag
+        self.vec = (self._blocks(flow[..., 0]), self._blocks(flow[..., 1]))
 
         if self.phase == "noise":
             self.noise.append(score)
@@ -396,11 +402,51 @@ class BOSDetector:
         return {"phase": self.phase, "alarm": self.alarm, "textured": textured, "airflow": air, **self.last}
 
     # ---------------------------------------------------------------
+    def _quiver(self, img, scale):
+        """Arrows for the measured background shift (BOS displacement), coloured blue to red by how far
+        over its own threshold each block is. Drawn only on and around clusters that look like gas, so a
+        quiet scene stays clean. Length: quiver_gain px per pixel of shift; the legend arrow is 1 px."""
+        p = self.p
+        if (self.phase != "run" or self.vec is None or self.ratio_map is None or self.candidates is None
+                or not self.candidates.any()):
+            return img
+        r = int(p["quiver_ring"])
+        k = np.ones((2 * r + 1, 2 * r + 1), np.uint8)
+        near = cv2.dilate(self.candidates.astype(np.uint8), k) > 0
+        show = (self.candidates | (near & (self.ratio_map > 0.5))) & self.usable
+        if self.masked is not None:
+            show &= ~self.masked
+        bs = p["block_size"] * scale
+        gain = p["quiver_gain"]
+        cap = 2.0 * bs
+        # 0.5x threshold blue .. 10x red, log scale; stop before the colormap's dark maroon end
+        level = 0.92 * np.clip(np.log(np.maximum(self.ratio_map, 1e-6) / 0.5) / np.log(20.0), 0, 1)
+        colours = cv2.applyColorMap((level * 255).astype(np.uint8).reshape(-1, 1), cv2.COLORMAP_JET).reshape(
+            level.shape + (3,))
+        vx, vy = self.vec
+        for by, bx in zip(*np.nonzero(show)):
+            dx, dy = float(vx[by, bx]) * gain, float(vy[by, bx]) * gain
+            n = (dx * dx + dy * dy) ** 0.5
+            if n < 3:
+                continue
+            if n > cap:
+                dx, dy = dx * cap / n, dy * cap / n
+            x0, y0 = int((bx + 0.5) * bs), int((by + 0.5) * bs)
+            c = tuple(int(v) for v in colours[by, bx])
+            cv2.arrowedLine(img, (x0, y0), (int(x0 + dx), int(y0 + dy)), c, 2, cv2.LINE_AA, tipLength=0.4)
+        w = img.shape[1]
+        x1, y = w - 14, 22
+        cv2.arrowedLine(img, (int(x1 - gain), y), (x1, y), (255, 255, 255), 2, cv2.LINE_AA, tipLength=0.3)
+        cv2.putText(img, "1 px shift", (int(x1 - gain) - 4, y + 18), cv2.FONT_HERSHEY_SIMPLEX, 0.45,
+                    (255, 255, 255), 1, cv2.LINE_AA)
+        return img
+
     def overlay(self, gray, scale=2):
         """Colour frame for the dashboard. Orange = what the detector treats as possible gas:
         clusters that are over threshold AND shimmer, shaded by how far over threshold they are.
         Normal flicker, drift and solid objects are never painted, so a quiet scene shows no
-        orange at all. Red-orange while the alarm is on."""
+        orange at all. Red-orange while the alarm is on. Arrows (quiver): the measured shift of the
+        background in and around those clusters, blue (half the threshold) to red (10x or more)."""
         img = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR).astype(np.float32)
         if self.usable is not None and not self.usable.all():
             img[self._to_px(~self.usable, gray.shape) > 0] *= 0.3
@@ -413,9 +459,12 @@ class BOSDetector:
             heat = np.clip(0.35 + 0.65 * heat, 0, 1) * (region > 0.15)       # always visible where flagged
             heat = cv2.GaussianBlur(heat.astype(np.float32), (0, 0), 2)
             warm = np.array([30, 60, 235] if self.alarm else [40, 110, 240], np.float32)   # BGR
-            img = img * (1 - heat[..., None] * 0.7) + warm * (heat[..., None] * 0.7)
+            a = 0.35 if self.p["quiver"] else 0.7          # lighter shading under the arrows
+            img = img * (1 - heat[..., None] * a) + warm * (heat[..., None] * a)
         img = np.clip(img, 0, 255).astype(np.uint8)
         img = cv2.resize(img, None, fx=scale, fy=scale, interpolation=cv2.INTER_NEAREST)
+        if self.p["quiver"]:
+            img = self._quiver(img, scale)
         if self.phase == "run" and not self.last.get("moving") and not self.last.get("disturbed"):
             img = self.airflow.draw(img, scale)
         msg = None
