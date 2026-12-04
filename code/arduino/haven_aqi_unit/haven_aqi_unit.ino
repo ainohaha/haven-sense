@@ -68,10 +68,26 @@ bool hubAlive() {
   return lastHubOk != 0 && (millis() - lastHubOk) < HUB_TIMEOUT_MS;
 }
 
-// v: 0 off .. 255 full (PWM, so orange can be full red + a little green; see led_state.h)
+// v: 0 off .. 255 full. Fully on and fully off are plain steady outputs; only an in-between value
+// (the little green in orange) uses PWM. Constant PWM on every leg made the SEN6x readings fail
+// (sensor restarting: "Warming up" / "Offline"), most likely switching noise reaching its I2C wires.
+// A pin is only touched when its value changes.
 void ledPin(int pin, uint8_t v) {
-  if (pin < 0) return;
-  analogWrite(pin, LED_COMMON_ANODE ? 255 - v : v);
+  static int16_t last[64];
+  static bool init = false;
+  if (!init) { for (auto& x : last) x = -1; init = true; }
+  if (pin < 0 || pin >= 64 || last[pin] == v) return;
+  uint8_t out = LED_COMMON_ANODE ? 255 - v : v;
+  uint8_t was = (last[pin] < 0) ? 0 : (LED_COMMON_ANODE ? 255 - last[pin] : last[pin]);
+  bool wasPwm = last[pin] >= 0 && was != 0 && was != 255;
+  if (out != 0 && out != 255) {
+    analogWrite(pin, out);
+  } else {
+    if (wasPwm) ledcDetach(pin);
+    pinMode(pin, OUTPUT);
+    digitalWrite(pin, out ? HIGH : LOW);
+  }
+  last[pin] = v;
 }
 
 // Without the hub the nest knows nothing about the room: level 0, green with a short dark blink
