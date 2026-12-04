@@ -68,9 +68,10 @@ bool hubAlive() {
   return lastHubOk != 0 && (millis() - lastHubOk) < HUB_TIMEOUT_MS;
 }
 
-void ledPin(int pin, bool on) {
+// v: 0 off .. 255 full (PWM, so orange can be full red + a little green; see led_state.h)
+void ledPin(int pin, uint8_t v) {
   if (pin < 0) return;
-  digitalWrite(pin, (on ^ LED_COMMON_ANODE) ? HIGH : LOW);
+  analogWrite(pin, LED_COMMON_ANODE ? 255 - v : v);
 }
 
 // Without the hub the nest knows nothing about the room: level 0, green with a short dark blink

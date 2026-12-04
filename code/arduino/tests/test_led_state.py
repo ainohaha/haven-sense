@@ -9,7 +9,13 @@ import tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 SRC = os.path.join(HERE, "led_state_host.cpp")
 
-RED, AMBER, GREEN, BLUE, PURPLE, OFF = (1, 0, 0), (1, 1, 0), (0, 1, 0), (0, 0, 1), (1, 0, 1), (0, 0, 0)
+RED, GREEN, BLUE, PURPLE, OFF = (255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 0, 255), (0, 0, 0)
+
+
+def is_orange(c):
+    """Full red, a little green (green at full power next to red reads yellow-green), no blue."""
+    r, g, b = c
+    return r == 255 and 0 < g <= 80 and b == 0
 
 
 def table():
@@ -35,7 +41,7 @@ def test_alarms_always_win_over_window_advice():
     for win in (0, 1, 2):
         for hub in (0, 1):
             assert colour(2, win, hub) == RED
-            assert colour(1, win, hub) == AMBER
+            assert is_orange(colour(1, win, hub))
 
 
 def test_window_colours_when_clear():
@@ -51,5 +57,5 @@ def test_no_window_colour_without_the_hub():
 
 def test_fallback_blink_unchanged():
     assert colour(0, win=0, hub=0, blink=1) == OFF       # green blinks off
-    assert colour(1, win=0, hub=0, blink=1) == RED       # amber flicks to red, as before
+    assert colour(1, win=0, hub=0, blink=1) == RED       # orange flicks to red, as before
     assert colour(2, win=0, hub=0, blink=1) == RED
