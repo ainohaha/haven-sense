@@ -20,6 +20,7 @@
 #include <ESPmDNS.h>
 #include <Wire.h>
 #include <SensirionI2cSen66.h>
+#include <esp_system.h>
 #include "led_state.h"
 
 #ifdef NO_ERROR
@@ -174,16 +175,45 @@ static bool indexValid(float v) {
   return !isnan(v) && v >= 1.0f && v <= 500.0f;
 }
 
+// Prints a Sensirion error with its number and meaning, e.g. "[SEN6x] reset failed: error 527 (...)"
+void sensorError(const char* what, int16_t err) {
+  char msg[64];
+  errorToString(err, msg, sizeof msg);
+  Serial.printf("[SEN6x] %s: error %d (%s); SDA %s, SCL %s\n", what, (int)err, msg,
+                digitalRead(D4) ? "high" : "LOW (bus stuck)", digitalRead(D5) ? "high" : "LOW");
+}
+
+// Frees an I2C bus a device is holding (SDA stuck low after a reset mid-transfer): up to 9 clock
+// pulses, then the bus starts again. A board reset does not power-cycle the sensor, so it can be
+// left halfway through a reply.
+void i2cRecover() {
+  Wire.end();
+  pinMode(D4, INPUT_PULLUP);
+  pinMode(D5, OUTPUT_OPEN_DRAIN);
+  digitalWrite(D5, HIGH);
+  delayMicroseconds(10);
+  for (int i = 0; i < 9 && digitalRead(D4) == LOW; i++) {
+    digitalWrite(D5, LOW);
+    delayMicroseconds(10);
+    digitalWrite(D5, HIGH);
+    delayMicroseconds(10);
+  }
+  Wire.begin(D4, D5);
+  sensor.begin(Wire, SEN66_I2C_ADDR_6B);
+}
+
 bool startSensor() {
+  static int attempts = 0;
+  if (attempts++ > 0) i2cRecover();   // every retry after the first: free the bus first
   int16_t err = sensor.deviceReset();
   if (err != NO_ERROR) {
-    Serial.println("[SEN6x] reset failed: check wiring and JST GH cable");
+    sensorError("reset failed (check wiring and JST GH cable)", err);
     return false;
   }
   delay(1200);
   err = sensor.startContinuousMeasurement();
   if (err != NO_ERROR) {
-    Serial.println("[SEN6x] startContinuousMeasurement failed");
+    sensorError("startContinuousMeasurement failed", err);
     return false;
   }
   Serial.println("[SEN6x] measuring");
@@ -215,6 +245,9 @@ void setup() {
   Serial.begin(115200);
   uint32_t t0 = millis();
   while (!Serial && millis() - t0 < 3000) delay(10);
+  // Why the board (re)started: 1 power-on, 3 software, 4 crash, 6/7 watchdog, 9 brownout (power dip)
+  int rr = (int)esp_reset_reason();
+  Serial.printf("[BOOT] reset reason %d%s\n", rr, rr == ESP_RST_BROWNOUT ? " (BROWNOUT: power dipped)" : "");
 
   for (int p : {PIN_LED_R, PIN_LED_G, PIN_LED_B, PIN_LED2_R, PIN_LED2_G}) if (p >= 0) pinMode(p, OUTPUT);
   updateLed();
@@ -248,6 +281,7 @@ void loop() {
   if (sensorRunning) {
     int16_t err = sensor.readMeasuredValues(pm1, pm25, pm4, pm10, rh, temp, voc, nox, co2);
     ok = (err == NO_ERROR);
+    if (!ok) sensorError("read failed", err);
     if (ok) {
       readFailures = 0;
       // The SEN6x answers 0xFFFF / 0x7FFF ("no value yet", e.g. right after a start); after
