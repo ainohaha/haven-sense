@@ -8,7 +8,7 @@ import { demoLink } from '../kiosk/demo'
 const q = new URLSearchParams(window.location.search)
 export const PHONE_DEMO: string | null = q.has('demo') ? q.get('demo') || 'clear' : null
 export const DEMO_SCREEN = q.get('screen')
-export const DEMO_ROOM = q.get('room') ?? 'kids_bedroom'
+export const DEMO_ROOM = q.get('room') ?? 'kitchen'
 export const DEMO_METRIC = q.get('metric') ?? 'ch4_lel'
 
 function setMethane(r: HubRoom, value: number, level: 'attention' | 'danger'): HubRoom {
@@ -30,6 +30,6 @@ export function phoneDemoLink(name: string): HubLink {
   const base = demoLink(name === 'attention' || name === 'danger' ? 'clear' : name)
   if (name !== 'attention' && name !== 'danger') return base
   const level = name === 'danger' ? 'danger' : 'attention'
-  const rooms = base.rooms.map((r) => (r.id === 'kids_bedroom' ? setMethane(r, level === 'danger' ? 24 : 7, level) : r))
+  const rooms = base.rooms.map((r) => (r.id === 'kitchen' ? setMethane(r, level === 'danger' ? 24 : 7, level) : r))
   return { ...base, rooms, overall: { ...base.overall!, level, label: level === 'danger' ? 'GET OUT' : 'Attention' } }
 }

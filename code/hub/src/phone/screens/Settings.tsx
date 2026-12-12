@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { CLOUD, enablePush, installAppLinks, pushState, signOut, type PushState } from '../../cloud'
+import { CLOUD, enablePush, installAppLinks, isPairedPhone, pushState, removePhone, signOut, useSession, type PushState } from '../../cloud'
 import { Toggle } from '../../kiosk/ui'
 import { loadContacts, saveContacts, type Contacts } from '../data'
 import type { PhoneProps, PhoneRoute } from '../routes'
@@ -47,6 +47,8 @@ const EDITORS: Record<Editor, { title: string; fields: { key: keyof Contacts; la
 
 export function Settings({ link, demo }: PhoneProps & { route: PhoneRoute }) {
   const cloud = demo ? !DEMO_LOCAL : CLOUD
+  const { session } = useSession()
+  const paired = demo || isPairedPhone(session)   // joined with a code from the hub, no account
   const [contacts, setContacts] = useState<Contacts>(() => (demo ? DEMO_CONTACTS : loadContacts()))
   const [editing, setEditing] = useState<Editor | null>(demo && DEMO_SETTINGS_SHEET && DEMO_SETTINGS_SHEET in EDITORS ? (DEMO_SETTINGS_SHEET as Editor) : null)
   const [toast, say] = useToast()
@@ -108,8 +110,16 @@ export function Settings({ link, demo }: PhoneProps & { route: PhoneRoute }) {
 
       {cloud && (
         <section className="flex flex-col">
-          <Caption className="pb-1">Account</Caption>
-          <SetRow title="Sign out" detail="Alerts stop on this phone until you sign in again" onClick={demo ? () => say('Signed out (demo)') : () => void signOut()} />
+          <Caption className="pb-1">{paired ? 'This phone' : 'Account'}</Caption>
+          {paired ? (
+            <SetRow
+              title="Remove this phone"
+              detail="It stops getting alerts and readings. To connect it again, show a new code on the hub."
+              onClick={demo ? () => say('Phone removed (demo)') : () => { if (window.confirm('Remove this phone from your home?')) void removePhone().then(() => window.location.reload()) }}
+            />
+          ) : (
+            <SetRow title="Sign out" detail="Alerts stop on this phone until you sign in again" onClick={demo ? () => say('Signed out (demo)') : () => void signOut()} />
+          )}
         </section>
       )}
 

@@ -146,7 +146,8 @@ def decide(s, out, confirmed_open, possible, sources, need, spread_info=None, da
                     for k in ("pm25", "o3", "no2", "pm10") if outdoor_mod.value(out, k) is not None]
         t = outdoor_mod.value(out, "temp")
         if t is not None and (t < outdoor_mod.BRIEF_BELOW_C or t > outdoor_mod.BRIEF_ABOVE_C):
-            return "open_brief", reasons + [f"{t:.0f} °C outside: {outdoor_mod.describe(out, 'temp')}"] + rain_note
+            hot_cold = "cold" if t < outdoor_mod.BRIEF_BELOW_C else "hot"
+            return "open_brief", reasons + [f"{hot_cold} outside: {outdoor_mod.describe(out, 'temp')}"] + rain_note
         return "open", reasons + rain_note
     if possible:
         how = {"co2_fall": "CO₂ fell fast", "temp_toward_outside": "temperature moved towards outside"}

@@ -29,8 +29,8 @@ Both boards are currently set to device `node-kids` / `aqi-kids`, in room `kids_
 
 | What | Path |
 |---|---|
-| Gas node sketch | `~/Documents/Arduino/haven_gas_node/` with `haven_gas_node.ino`, `bos_node.h` and `canary_audio.h` (all three are needed; repo: `code/arduino/haven_gas_node/`) |
-| AQI unit sketch | `~/Documents/Arduino/haven_aqi_unit/haven_aqi_unit.ino` |
+| Gas node (bird) sketch | `~/Documents/Arduino/haven_gas_node/` with `haven_gas_node.ino`, `bos_node.h` and `canary_audio.h` (all three are needed; `sync_dashboard.command` copies them; repo: `code/arduino/haven_gas_node/`) |
+| AQI unit (nest) sketch | `~/Documents/Arduino/haven_aqi_unit/` with `haven_aqi_unit.ino` and `led_state.h` (the room light; repo: `code/arduino/haven_aqi_unit/`) |
 | Hub backend (Flask) | `~/Documents/haven_hub/backend/haven_hub.py` |
 | Hub BOS detector | `~/Documents/haven_hub/backend/bos.py` |
 | Hub cloud link (Supabase) | `~/Documents/haven_hub/backend/cloud.py` |

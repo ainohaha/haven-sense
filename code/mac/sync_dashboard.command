@@ -61,7 +61,7 @@ cp "$REPO/code/Update Haven Pi.command" "$HOME/Desktop/Update Haven Pi.command"
 chmod +x "$HOME/Desktop/Update Haven Pi.command"
 mkdir -p "$ARD/haven_gas_node" "$ARD/haven_aqi_unit"
 rsync -a "$REPO/code/arduino/haven_gas_node/" "$ARD/haven_gas_node/"
-cp "$REPO/code/arduino/haven_aqi_unit.ino" "$ARD/haven_aqi_unit/haven_aqi_unit.ino"
+rsync -a "$REPO/code/arduino/haven_aqi_unit/" "$ARD/haven_aqi_unit/"
 echo "Hub, dashboard, Pi scripts and both sketches updated on the Mac."
 
 # ---------------------------------------------------------------- 3

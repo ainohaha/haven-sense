@@ -3,7 +3,7 @@ import { CARDS, type HubLink, type HubRoom, type Level, type Metric, type Overal
 // ?demo=<scenario>: the design's example data, to check each screen against Figma without a hub.
 //   home: clear attention danger two offline wifi night saver
 //   alerts: gas co silenced normal
-// Add &screen=room&room=kids_bedroom (or sensor&metric=co2) to open another screen on that data.
+// Add &screen=room&room=kitchen (or sensor&metric=co2) to open another screen on that data.
 
 const params = new URLSearchParams(window.location.search)
 export const DEMO: string | null = params.has('demo') ? params.get('demo') || 'clear' : null
@@ -50,16 +50,16 @@ function scenario(name: string): { rooms: HubRoom[]; overall: Overall } {
   let quiet = 0
   switch (name) {
     case 'attention':
-      set(1, room('kids_bedroom', 'Kid’s bedroom', 'bear', 'KB-01', 'attention', 'co2', { co2: 1240 }))
+      set(2, room('kitchen', 'Kitchen', 'kitchen', 'KT-01', 'attention', 'co2', { co2: 1240 }))
       level = 'attention'
       break
     case 'danger':
-      set(1, room('kids_bedroom', 'Kid’s bedroom', 'bear', 'KB-01', 'danger', 'plume', { ch4_lel: 24 }))
+      set(2, room('kitchen', 'Kitchen', 'kitchen', 'KT-01', 'danger', 'plume', { ch4_lel: 24 }))
       level = 'danger'
       break
     case 'two':
-      set(1, room('kids_bedroom', 'Kid’s bedroom', 'bear', 'KB-01', 'danger', 'plume', { ch4_lel: 24 }))
-      set(2, room('kitchen', 'Kitchen', 'kitchen', 'KT-01', 'attention', 'co', { co: 42 }))
+      set(2, room('kitchen', 'Kitchen', 'kitchen', 'KT-01', 'danger', 'plume', { ch4_lel: 24 }))
+      set(1, room('kids_bedroom', 'Kid’s bedroom', 'bear', 'KB-01', 'attention', 'co', { co: 42 }))
       level = 'danger'
       break
     case 'offline':

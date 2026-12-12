@@ -4,7 +4,7 @@ import { demoSeries } from '../../kiosk/screens/room.demo'
 import type { Thresholds } from '../../kiosk/screens/sensorMeta'
 
 // ?demo data for the phone's Room and Sensor screens (no hub, no cloud).
-//   Room 29:2758               ?demo=clear&screen=room                (Kid's bedroom, methane Danger)
+//   Room 29:2758               ?demo=clear&screen=room                (Kitchen, methane Danger)
 //   Sensor chart 29:2865       ?demo=clear&screen=sensor              (methane, 1 hour)
 //   Full screen 71:3911        ?demo=clear&screen=sensorFull          (landscape, 852 x 393)
 //   Offline room               ?demo=offline&screen=room&room=utility_room
@@ -13,8 +13,8 @@ import type { Thresholds } from '../../kiosk/screens/sensorMeta'
 
 export const DEMO_PHOTO = '/haven/room-x-kids-bedroom.jpg'
 
-/** The design's room: Kid's bedroom with methane at 24 % LEL */
-export const DESIGN_ROOM = 'kids_bedroom'
+/** The design's room: Kitchen with methane at 24 % LEL */
+export const DESIGN_ROOM = 'kitchen'
 
 /** Today at h:m (local), in unix seconds */
 function today(h: number, m: number) {

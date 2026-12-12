@@ -7,6 +7,7 @@ Off unless ~/.haven/cloud.env exists (HAVEN_CLOUD_ENV overrides the path):
     HAVEN_HOME_ID=<uuid of your row in public.homes>
     # optional
     READINGS_EVERY_S=10                          # how often each device's readings are stored
+    HAVEN_PHONE_URL=https://<your phone app>     # put in the "Add a phone" QR (without it: code only)
 
 What it does (all outgoing HTTPS, so no port forwarding; alarms never wait on it):
   - readings: each live device's metrics every READINGS_EVERY_S  -> public.readings
@@ -22,9 +23,12 @@ is there, so nothing is lost while the Pi is offline. The camera picture is neve
 See code/cloud/README.md for setting up the Supabase side.
 """
 import datetime as dt
+import hashlib
 import json
 import logging
 import os
+import re
+import secrets
 import sqlite3
 import threading
 import time
@@ -40,10 +44,22 @@ COMMANDS_EVERY_S = 2
 COMMAND_MAX_AGE_S = 120
 BATCH = 200
 OUTBOX_MAX_ROWS = 500_000      # about a month of readings for two devices; oldest dropped beyond
+PAIR_CODE_S = 600              # an "Add a phone" code works for 10 min, for one phone
+PAIR_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"   # no 0/O, 1/I: easy to read off the screen
+PAIR_LEN = 8                   # 32^8 = 1.1e12 codes; with 10 min and one use, guessing is hopeless
 
 
 def iso(t):
     return dt.datetime.fromtimestamp(t, dt.timezone.utc).isoformat()
+
+
+def normalize_code(code):
+    """What haven_pair() hashes: letters and digits only, upper case ("abcd-2345" -> "ABCD2345")."""
+    return re.sub(r"[^A-Za-z0-9]", "", code or "").upper()
+
+
+def code_hash(code):
+    return hashlib.sha256(normalize_code(code).encode()).hexdigest()
 
 
 def read_env(path=ENV_PATH):
@@ -122,6 +138,7 @@ class Cloud:
     def __init__(self, cfg, snapshot, apply_command, outbox_path=OUTBOX_PATH, clock=time.time):
         self.rest = Rest(cfg["SUPABASE_URL"], cfg["SUPABASE_SERVICE_KEY"])
         self.home = cfg["HAVEN_HOME_ID"]
+        self.phone_url = (cfg.get("HAVEN_PHONE_URL") or "").rstrip("/") or None
         self.readings_every = float(cfg.get("READINGS_EVERY_S", 10))
         self.snapshot = snapshot
         self.apply_command = apply_command
@@ -193,6 +210,19 @@ class Cloud:
             log.info("command %s %s %s -> %s %s", c.get("id"), c["kind"], c["target"], "ok" if ok else "failed", result)
             self.rest.call("PATCH", f"commands?id=eq.{c['id']}",
                            dict(status="done" if ok else "failed", result=result, done_at=iso(self.clock())))
+
+    # ---- pairing a phone ----
+    def create_pair_code(self):
+        """A one-time code for the hub screen. Only its SHA-256 goes to Supabase; the phone sends the
+        code to haven_pair() (schema.sql), which joins it to this home. Raises when offline."""
+        code = "".join(secrets.choice(PAIR_ALPHABET) for _ in range(PAIR_LEN))
+        expires = self.clock() + PAIR_CODE_S
+        # no expires_at: the database sets it (now() + 10 min) from its own clock, as the Pi's clock
+        # may be wrong; `expires` here only drives the countdown on the hub's screen
+        self.rest.call("POST", "home_pair_codes", {"code_hash": code_hash(code), "home_id": self.home})
+        shown = f"{code[:4]}-{code[4:]}"
+        url = f"{self.phone_url}/#pair={code}" if self.phone_url else None
+        return dict(code=shown, url=url, expires=expires)
 
     # ---- loop ----
     def step(self):

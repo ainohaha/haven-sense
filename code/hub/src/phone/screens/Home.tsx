@@ -4,7 +4,7 @@ import { ringDate, useNow } from '../../kiosk/ui'
 import { birdsLine } from '../../kiosk/screens/Home'
 import { logHelp, tel } from '../data'
 import type { PhoneProps } from '../routes'
-import { BigButton, Dial, RoomRow, rowState } from '../ui'
+import { BigButton, Dial, RoomRow, rowState, useScreenWidth } from '../ui'
 
 // Home: All clear 29:2500 · Attention 112:4092 (Get help, Find the leak) · Danger 112:4218
 // (Call emergency services: dials 911, then shows Help on the way)
@@ -19,6 +19,8 @@ export function Home({ link, go }: PhoneProps) {
   const what = alertRoom ? `${sensorName(alertRoom)} · ${alertRoom.name}` : null
   const subtitle = !link.connected ? 'Connecting to your home…' : what && level !== 'clear' ? what : birdsLine(link)
   const alerting = level !== 'clear'
+  const width = useScreenWidth()
+  const dial = Math.min(alerting ? 295 : 298.07, width - 32)
 
   const detail = (r: HubRoom) => {
     const st = rowState(r)
@@ -34,7 +36,7 @@ export function Home({ link, go }: PhoneProps) {
 
   return (
     <div className={`flex flex-col items-center px-5 pb-4 ${alerting ? 'gap-[35px] pt-[60px]' : 'gap-[37px] pt-[53px]'}`}>
-      <Dial state={level} date={ringDate(now)} headline={headline} subtitle={subtitle} size={alerting ? 295 : 298.07} />
+      <Dial state={level} date={ringDate(now)} headline={headline} subtitle={subtitle} size={dial} />
       {level === 'danger' && (
         <BigButton
           tone="danger"

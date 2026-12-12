@@ -65,7 +65,7 @@ export function Help({ link, go, back, demo, route }: PhoneProps & { route: Phon
   return (
     <div className="flex h-full flex-col">
       <StatusBar />
-      <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
+      <div className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain">
         <div className="flex flex-col gap-[10px] px-5 pt-2 pb-3">
           <div className="flex items-center justify-between">
             <h1 className="font-title text-[24px] leading-[28px] font-bold text-ink">Get help</h1>

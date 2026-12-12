@@ -64,7 +64,7 @@ export function HelpOnWay({ link, go, demo, route }: PhoneProps & { route: Phone
   return (
     <div className="flex h-full flex-col">
       <StatusBar />
-      <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
+      <div className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain">
         <div className="flex flex-col gap-10 px-5 pt-5 pb-3">
           <div className="flex flex-col gap-[25px]">
             <div className="flex flex-col gap-3">

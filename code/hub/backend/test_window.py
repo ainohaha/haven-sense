@@ -99,6 +99,8 @@ def test_cold_outside_says_open_briefly(st):
     fill(st, "bedroom", lambda m: dict(co2=1300.0))
     r = run(advisor(st, ["bedroom"], obs={**CLEAN, "temp": ob(-3.0, "°C", "Synoptic", "Allston", 1.1)}))["bedroom"]
     assert r["advice"] == "open_brief" and r["text"] == "Open a window for 10 min"
+    # -3 °C as measured, shown in °F on the hub: 26.6 -> "27 °F"
+    assert any(x.startswith("cold outside: 27 °F (Allston, 1.1 km") for x in r["reasons"]), r["reasons"]
 
 
 def test_poor_outdoor_air_says_keep_closed(st):
@@ -509,3 +511,58 @@ def test_wrong_clock_refuses_outdoor_data():
     outdoor.check_clock(None, t)                                            # no Date header: nothing to compare
     got = outdoor.fetch_rain(t, get_text=lambda u: outdoor.check_clock(server, t - 1_723_312))
     assert got["obs"] == {} and "clock is 19.9 days slow" in got["errors"][0]
+
+
+def test_gas_node_led_gets_the_window_advice(tmp_path, monkeypatch):
+    """The hub's reply to a gas node carries "win": 1 open (blue LED), 2 close (purple), 0 neither."""
+    monkeypatch.setenv("HAVEN_SETTINGS", str(tmp_path / "s.json"))
+    monkeypatch.setenv("HAVEN_HISTORY", str(tmp_path / "h.sqlite"))
+    import haven_hub
+    for advice, win in (("open", 1), ("open_brief", 1), ("close", 2), ("keep_closed", 0),
+                        ("check_window", 0), ("none", 0)):
+        monkeypatch.setattr(haven_hub.WINDOW, "room", lambda r, a=advice: {"advice": a})
+        assert haven_hub.window_led("kitchen") == win
+    monkeypatch.setattr(haven_hub.WINDOW, "room", lambda r: None)
+    assert haven_hub.window_led("kitchen") == 0                       # before the first pass
+    c = haven_hub.app.test_client()
+    r = c.post("/api/ingest", json={"device": "node-new", "room": "kitchen", "kind": "gas", "metrics": {}}).get_json()
+    assert r["win"] == 0                                              # a bird not added yet: no advice
+    # The room light is on the nest (the air-quality unit): its reply carries the same advice
+    monkeypatch.setattr(haven_hub.WINDOW, "room", lambda r: {"advice": "close"})
+    r = c.post("/api/ingest", json={"device": "aqi-kids", "room": "kids_bedroom", "kind": "aqi",
+                                    "metrics": {"co2": 600}}).get_json()
+    assert r["win"] == 2 and r["alarm"] in (0, 1, 2)
+
+
+def test_sen6x_no_value_codes_are_missing_not_readings(tmp_path, monkeypatch):
+    """The SEN6x's first answer after a start is all "no value yet" codes; none may reach the history
+    or the window inference (a 163.8 degree room would look like a heat event)."""
+    monkeypatch.setenv("HAVEN_SETTINGS", str(tmp_path / "s.json"))
+    monkeypatch.setenv("HAVEN_HISTORY", str(tmp_path / "h.sqlite"))
+    import haven_hub
+    first = {"pm1": 6553.5, "pm25": 6553.5, "pm4": 6553.5, "pm10": 6553.5, "rh": 327.7,
+             "temp": 163.8, "voc": 3277, "nox": 3277, "co2": None}
+    assert all(v is None for v in haven_hub.clean_metrics(first).values())
+    real = {"pm1": 3.1, "pm25": 4.2, "pm4": 4.5, "pm10": 4.6, "rh": 34.2, "temp": 27.1,
+            "voc": 100, "nox": 1, "co2": 646}
+    assert haven_hub.clean_metrics(real) == real
+
+
+def test_room_light_is_red_at_any_danger_reading(tmp_path, monkeypatch):
+    """A single AQI reading at its danger level turns the room light red ("light": 2), while the
+    room's alarm stays at attention (one signal on its own is never GET OUT for the siren)."""
+    monkeypatch.setenv("HAVEN_SETTINGS", str(tmp_path / "s.json"))
+    monkeypatch.setenv("HAVEN_HISTORY", str(tmp_path / "h.sqlite"))
+    import haven_hub
+    c = haven_hub.app.test_client()
+    post = lambda m: c.post("/api/ingest", json={"device": "aqi-kids", "room": "kids_bedroom", "kind": "aqi",
+                                                 "metrics": m}).get_json()
+    d = haven_hub.METRICS["co2"]["danger"]
+    r = post({"co2": d + 100})
+    assert r["light"] == 2 and r["alarm"] == 1
+    r = post({"co2": haven_hub.METRICS["co2"]["attention"] + 50})
+    assert r["light"] == 1 and r["alarm"] == 1
+    r = post({"co2": 450})
+    assert r["light"] == 0 and r["alarm"] == 0
+    r = post({"pm25": 60.0})          # PM2.5 danger 55.5 µg/m³ (smoothed from the first reading)
+    assert r["light"] == 2

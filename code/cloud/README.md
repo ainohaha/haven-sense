@@ -142,6 +142,26 @@ What sends an alert:
 | A room goes offline while alerting | "Haven lost contact with Kitchen", urgent |
 | Someone hushes an alarm | "Kitchen: alarm hushed", with who and for how long |
 
+## 3b. Phones without an account (pair by QR, added 2026-11-30)
+
+A phone can join the home with no email or password. The hub's screen shows a one-time code and a QR code (**Settings > Household > Add a phone**). The phone scans the QR code, or types the code in the app. It then signs in anonymously (a hidden identity kept on that phone) and the database adds it to the home. Each code works once, for 10 minutes. Only a SHA-256 of each code is stored, and only the hub's own screen can make codes (`POST /api/pair` answers localhost only).
+
+To switch it on:
+
+1. Run `schema.sql` again in the SQL editor (safe to repeat). It adds `home_pair_codes`, the `haven_pair()` function and the policy that lets a phone remove itself.
+2. In the Supabase dashboard, allow anonymous sign-ins (Authentication, Sign In / Providers). Without it the phone says "Pairing is not switched on yet". Supabase's documentation recommends CAPTCHA or rate limits for anonymous sign-ins against abuse; check their current guidance.
+3. On the Pi, add the phone app's address to `~/.haven/cloud.env`, so the QR code opens it:
+
+   ```
+   HAVEN_PHONE_URL=https://<your phone app address>
+   ```
+
+   Then `sudo systemctl restart haven-hub`. Without it the hub shows the code only, to type in.
+
+Who can join: anyone who sees the hub's screen while a code is shown. A phone leaves with **Settings > Remove this phone** in the app. To remove one from here, delete its row in `home_members` (role `phone`). Email sign-in still works for existing accounts ("Sign in with email instead").
+
+On iPhone, a Home Screen app may keep its own storage apart from Safari (not verified on a device). If the QR code opens Safari but Haven is already on the Home Screen, open Haven from the Home Screen and type the code there.
+
 ## 4. Using the data
 
 Readings arrive about every 10 s per device, as JSON in `readings.metrics`. Two examples:

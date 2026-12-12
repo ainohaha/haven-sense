@@ -2,7 +2,8 @@
 """
 Haven hub (Raspberry Pi 5)
 
-  POST /api/ingest        devices send readings; reply is {"alarm": 0|1|2} for that device's room
+  POST /api/ingest        devices send readings; reply is {"alarm": 0|1|2, "light": 0|1|2, ...} for that
+                          device's room (light: worst sensor, uncapped, for the nest's room light)
   GET  /api/state         everything the dashboard home screen needs (overall + every room)
   GET  /api/room/<id>     one room: metric cards + live stream URL for the room page
   GET  /api/devices       raw per-device data (+ camera / BOS status for gas nodes)
@@ -42,6 +43,7 @@ import secrets
 import subprocess
 import threading
 import time
+import urllib.error
 import urllib.request
 
 import cv2
@@ -169,7 +171,10 @@ METRICS = {
 }
 
 # Values the SEN6x uses to mean "not available yet"
-INVALID_AT_OR_ABOVE = {"pm25": 6553.0, "pm10": 6553.0, "voc": 3276.0, "nox": 3276.0, "co2": 65535, "rh": 327.0}
+# The SEN6x's "no value yet" codes (0xFFFF / 0x7FFF scaled), e.g. its first answer after a start:
+# never a measurement, so stored and shown as missing
+INVALID_AT_OR_ABOVE = {"pm1": 6553.0, "pm25": 6553.0, "pm4": 6553.0, "pm10": 6553.0, "voc": 3276.0,
+                       "nox": 3276.0, "co2": 65535, "rh": 327.0, "temp": 163.0}
 PM_SMOOTHING = 0.2      # exponential smoothing on PM2.5 and PM10 (the AQI itself is a 24 h average)
 
 
@@ -541,7 +546,7 @@ def room_state(room_id, now):
     cfg = room_cfg(room_id) or {}
     state = dict(id=room_id, name=cfg.get("name", room_id), icon=cfg.get("icon", "home"),
                  code=cfg.get("code"), level="no_device",
-                 label=LABELS["no_device"], alarm=0, fill=0.0, degraded=False,
+                 label=LABELS["no_device"], alarm=0, light=0, fill=0.0, degraded=False,
                  stream_url=None, streaming=False, camera=None, plume=False, metrics=[],
                  worst_metric=None, co_exposure=0.0, privacy=False, hush_s=0,
                  last_seen=max((d.get("last_seen", 0) for _, d in devs), default=None))
@@ -598,6 +603,9 @@ def room_state(room_id, now):
             card["status_text"] = METRIC_LABELS[card["level"]]
             state["metrics"].append(card)
 
+    # The room light (nest RGB) shows the worst sensor as it is: any reading at its danger level is
+    # red. The room's alarm below keeps "one signal on its own is never GET OUT" for the siren.
+    sensor_worst = alarm
     confirmed = SEVERITY.index(confirm_level) >= SEVERITY.index(CONFIRM_AT)
     if state["plume"] and confirmed:
         worst, worst_metric = "danger", "plume"
@@ -620,6 +628,7 @@ def room_state(room_id, now):
     state["level"] = worst if any_live else "offline"
     state["label"] = LABELS[state["level"]]
     state["alarm"] = alarm if any_live else 0
+    state["light"] = max(sensor_worst, alarm) if any_live else 0
     state["fill"] = fill
     state["worst_metric"] = worst_metric
     state["co_exposure"] = round(co_exposure, 3)   # 1.0 = sustained-CO GET OUT
@@ -682,7 +691,7 @@ def ingest():
                        posted_room=room, rssi=d.get("rssi"), fw=d.get("fw"), last_seen=now,
                        unassigned=reg is None, removed=bool(reg and reg.get("removed")),
                        metrics=clean_metrics(d.get("metrics") or {}))
-            return jsonify(alarm=0, hush_s=0, vol=SETTINGS["alerts"]["volume"], quiet=False)
+            return jsonify(alarm=0, hush_s=0, vol=SETTINGS["alerts"]["volume"], quiet=False, win=0, light=0)
         room = reg["room"]
         dev.pop("unassigned", None)
         dev.pop("removed", None)
@@ -715,7 +724,15 @@ def ingest():
     # Danger always sounds.
     quiet = registry.quiet_now(SETTINGS, now)
     hush_s = max(rs["hush_s"], quiet) if (quiet and rs["alarm"] == 1) else rs["hush_s"]
-    return jsonify(alarm=rs["alarm"], hush_s=hush_s, vol=SETTINGS["alerts"]["volume"], quiet=bool(quiet))
+    return jsonify(alarm=rs["alarm"], hush_s=hush_s, vol=SETTINGS["alerts"]["volume"], quiet=bool(quiet),
+                   win=window_led(room), light=rs["light"])
+
+
+def window_led(room):
+    """The window advice for a gas node's LED: 1 open a window (blue), 2 close it (purple), 0 neither.
+    The node only shows it while the room is clear, so an alarm colour is never hidden."""
+    a = (WINDOW.room(room) or {}).get("advice")
+    return 1 if a in ("open", "open_brief") else 2 if a == "close" else 0
 
 
 ALERT_SINCE = {}       # room -> when its current Elevated / Danger stretch began
@@ -989,6 +1006,28 @@ HUB_VERSION = "2.5.0"
 @app.get("/api/hub")
 def hub_info():
     return jsonify(version=HUB_VERSION, **SETTINGS["hub"], **registry.hub_status(CLOUD))
+
+
+@app.post("/api/pair")
+def pair_phone():
+    """A one-time code (and QR link) that lets one phone join this home in the Haven app, no sign-in.
+    Only the hub's own screen may ask: seeing it is the proof of access, so a phone on the hotspot
+    cannot make codes for itself."""
+    if request.remote_addr not in ("127.0.0.1", "::1"):
+        return jsonify(error="codes are only shown on the hub's own screen"), 403
+    if CLOUD is None:
+        return jsonify(error="this hub is not linked to the Haven app (no cloud.env)"), 409
+    try:
+        p = CLOUD.create_pair_code()
+    except urllib.error.HTTPError as e:   # Supabase answered but refused: say why (schema not updated?)
+        detail = e.read().decode(errors="replace")[:300]
+        log.warning("pair: Supabase refused the code (%s): %s", e.code, detail)
+        return jsonify(error=f"the Haven app refused the code ({e.code}); run code/cloud/schema.sql again in Supabase"), 502
+    except Exception as e:   # offline
+        log.warning("pair: could not create a code: %s", e)
+        return jsonify(error="could not reach the Haven app; check the hub's internet"), 503
+    emit_event("phone_code", room=None, by="hub screen")
+    return jsonify(code=p["code"], url=p["url"], expires_in=round(p["expires"] - time.time()))
 
 
 @app.route("/api/settings", methods=["GET", "POST"])

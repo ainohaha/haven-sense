@@ -108,7 +108,7 @@ def co_ppm(t):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--hub", default="localhost:5000")
-    ap.add_argument("--room", default="kids_bedroom")
+    ap.add_argument("--room", default="kitchen")
     ap.add_argument("--cam-port", type=int, default=8081)
     ap.add_argument("--no-aqi", action="store_true")
     ap.add_argument("--no-gas", action="store_true")

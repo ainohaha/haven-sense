@@ -39,7 +39,7 @@ function navOf(r: Route): Nav {
 
 function initialRoute(): Route {
   if (!DEMO_SCREEN) return { name: 'home' }
-  const room = DEMO_ROOM ?? 'kids_bedroom'
+  const room = DEMO_ROOM ?? 'kitchen'
   if (DEMO_SCREEN === 'room') return { name: 'room', room }
   if (DEMO_SCREEN === 'sensor') return { name: 'sensor', room, metric: DEMO_METRIC ?? 'co2' }
   if (DEMO_SCREEN === 'bird') return { name: 'bird', room }

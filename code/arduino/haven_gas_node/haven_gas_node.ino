@@ -3,7 +3,8 @@
 //   CO   : DFRobot SEN0466 (I2C 0x74) on D4/D5
 //   CH4  : DFRobot SEN0565 analog on D0
 //   Amp  : MAX98357 I2S  BCLK D10, LRC D9, DIN D8
-//   LED  : RGB common cathode R D6, G D3, B D1 (or single red LED on D6)
+//   LED  : none fitted on the bird (the room light is on the nest: haven_aqi_unit). To fit one:
+//          RGB common cathode R D6, G D3, B D1 (or single red LED on D6), and set the pins below.
 //   Cam  : onboard OV camera, grayscale MJPEG at http://<node-ip>:81/stream
 //
 // Gas plume detection (BOS, background-oriented schlieren)
@@ -57,8 +58,8 @@ const char* WIFI_PASS = "havenhub123";
 const char* HUB_HOST  = "haven";                             // the Pi's hostname: found as haven.local
 const char* HUB_IP    = "10.42.0.1";                         // the Pi on HavenHub is always 10.42.0.1 (set "" to find it as haven.local)
 const uint16_t HUB_PORT = 5000;
-const char* DEVICE_ID = "node-kids";                          // unique per board
-const char* ROOM_ID   = "kids_bedroom";                       // must match a room id in haven_hub.py
+const char* DEVICE_ID = "node-kitchen";                        // unique per board
+const char* ROOM_ID   = "kitchen";                            // must match a room id in haven_hub.py
 
 // Pins
 const int PIN_CH4    = D0;    // set to -1 if the methane sensor is not wired (a floating pin false-alarms)
@@ -68,9 +69,9 @@ const int PIN_DIN    = D8;
 const int PIN_LRC    = D9;
 const int PIN_BCLK   = D10;
 const int PIN_AMP_SD = -1;    // set to D7 only if SD is wired AND your amp board has an SD pull-up
-const int PIN_LED_R  = D6;
-const int PIN_LED_G  = D3;    // set to -1 for a single red LED
-const int PIN_LED_B  = D1;    // set to -1 for a single red LED
+const int PIN_LED_R  = -1;    // no LED on the bird; D6 to fit one
+const int PIN_LED_G  = -1;    // D3 (keep -1 for a single red LED)
+const int PIN_LED_B  = -1;    // D1 (keep -1 for a single red LED)
 const bool LED_COMMON_ANODE = false;
 
 // Methane front end: 1.0 for Option B (3.3 V, direct).

@@ -31,4 +31,4 @@ export const DEMO_HUB: HubStatus = {
 
 /** Bird firmware and camera per room, as /api/birds and the live link would report them */
 export const DEMO_FIRMWARE = '1.8.2'
-export const DEMO_CAMERA_ROOMS = ['kids_bedroom']
+export const DEMO_CAMERA_ROOMS = ['kitchen']

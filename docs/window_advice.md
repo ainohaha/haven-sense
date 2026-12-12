@@ -55,15 +55,52 @@ Checked by running the PR's tests (10 pass) and four extra probes on its code.
 | Advice | Message | When |
 |---|---|---|
 | `open` | Open a window | Indoor stuffy, fumes, humid or smoky; outdoor measured and cleaner; radar shows no rain (or the room is at the danger level) |
-| `open_brief` | Open a window for 10 min | Same, but below 5 °C or above 32 °C outside (Synoptic) |
+| `open_brief` | Open a window for 10 min | Same, but below 5 °C (41 °F) or above 32 °C (89.6 °F) outside (Synoptic) |
 | `keep_closed` | Keep windows closed | Indoor needs air but outdoor measured air is poor |
 | `check_window` | Airflow change: check for an open window | Sensors suggest an opening (not confirmed) |
 | `close` | Close the window | A window marked open, and outdoor air is poor, pollution is coming in from outside, or the radar shows rain (unless the room is at the danger level) |
 | `none` | (nothing) | Anything else, any gas alarm, or no outdoor air measured within 2 miles |
 
+## Room light on the nest (2026-11-30)
+
+The room light (two RGB modules) is wired to the nest, the air-quality unit's XIAO on the breadboard, not to the bird (the gas node with the camera, CO and methane). The hub's reply to every registered device in a room carries the room's `"alarm"` (0 clear, 1 attention, 2 danger) and `"win"`: 1 for "open a window" (or "for 10 min"), 2 for "close the window", 0 otherwise. The nest (`code/arduino/haven_aqi_unit/`) shows them on R D6, G D3, B D1, with the second module on R D2, G D7 and blue shared on D1. Alarms always win; a window colour is shown only while the room is clear and the hub is reachable (`code/arduino/haven_aqi_unit/led_state.h`):
+
+| State | Light |
+|---|---|
+| Any sensor in the room at its danger level (CO2, PM2.5, VOC, CO, methane...), or GET OUT | red |
+| Any sensor at its attention level (and none at danger) | amber |
+| Clear, open a window | blue |
+| Clear, close the window | purple |
+| Clear, otherwise | green |
+| Hub not reachable for 15 s | green with a short dark blink every 2 s |
+
+The light uses the hub's `"light"` level: the worst sensor in the room as it is. The room's `"alarm"` (the siren and the hub's GET OUT screen) keeps the rule that one signal on its own is never GET OUT, so a single reading at its danger level is red on the light but "Needs attention" on the hub. A nest with an older hub, which sends no `"light"`, falls back to `"alarm"`.
+
+The nest has no gas sensors, so without the hub it does not know the room's state. The team chose the blinking green for that case (same pattern as the bird's fallback); it is a "no hub" signal, not a verified all-clear. The bird keeps its own alarm and sound without the hub. The bird has no LED fitted (its LED pins are set to -1).
+
+Tested on a laptop by `code/arduino/tests/test_led_state.py`; the hub side by `test_gas_node_led_gets_the_window_advice` (gas node and nest replies).
+
+## Nest sensor start-up (SEN6x datasheet v1.0, Oct 2026)
+
+The nest sends a reading as `"warming"` (the hub shows "Warming up" and keeps nothing in the history) until the sensor's documented start-up time has passed. It sends it as `null` when the sensor answers with its "unknown" code after that. The times restart whenever measurement restarts (power-on, reset, or a re-initialised sensor).
+
+| Reading | Rule | Source |
+|---|---|---|
+| PM1, PM2.5, PM4, PM10 | warming for 30 s after measurement starts | Table 2: start-up time 30 s, "until a stable measurement is obtained" |
+| RH, temperature, CO2 | warming only while still unknown in those first 30 s (CO2 is unknown for up to 6 s) | Table 34 |
+| VOC index | shown once the rest is live (team choice); warming while outside 1 to 500 during the first 1 h, `null` after | Table 4: range 1 to 500; within specification after < 1 h |
+| NOx index | shown once the rest is live (team choice); warming while outside 1 to 500 during the first 6 h, `null` after | Table 4: range 1 to 500; within specification after < 6 h |
+| Any field | the unknown codes 0xFFFF / 0x7FFF (PM 6553.5, RH 327.67, T 163.835, VOC/NOx 3276.7, CO2 65535) are never readings; the hub drops them too | Table 34 |
+
+So for their first 1 h (VOC) and 6 h (NOx) the indices are shown although they are not yet within Sensirion's specification. Not done yet: CO2 accuracy needs a forced recalibration or 2 days of operation with ~400 ppm air (Section 1.5.1), and the sensor's error flags (Read Device Status, Section 4.8.19) are not read.
+
+## Temperature units (2026-11-30)
+
+Temperatures are measured, stored, compared and kept in the audit trail in °C, as the sensors and Synoptic report them (each stored outdoor observation carries its unit). The hub and the phone app show them in °F: the room pages' climate line and the advice reasons ("cold outside: 27 °F (Allston, 1.1 km, 2 PM)"), converted with F = C × 9/5 + 32.
+
 ## Tests
 
-`code/hub/backend/test_window.py`, 37 tests, all passing with the same noise every run.
+`code/hub/backend/test_window.py`, 39 tests, all passing with the same noise every run.
 
 | Area | Tests |
 |---|---|
