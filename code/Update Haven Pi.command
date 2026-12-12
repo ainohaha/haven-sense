@@ -31,7 +31,7 @@ fi
 echo "    $(du -h "$PKG" | cut -f1) packed."
 
 if ! nc -z -G 3 10.42.0.1 22 2>/dev/null; then
-  fail "can't reach the Pi. Join the HavenHub Wi-Fi on this Mac (password havenhub123) and try again."
+  fail "can't reach the Pi. Join the HavenHub Wi-Fi on this Mac and try again."
 fi
 
 echo "2/4 Copying to the Pi (type the Pi password if asked)..."

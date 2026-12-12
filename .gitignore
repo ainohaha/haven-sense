@@ -9,3 +9,6 @@ code/arduino/audio_src/preview/
 code/hub/.env*
 code/hub/dist-phone/
 code/cloud/supabase/.temp/
+
+# Wi-Fi password for the firmware (copy wifi_secrets.example.h)
+wifi_secrets.h

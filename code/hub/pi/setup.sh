@@ -10,9 +10,9 @@
 #   - The Pi needs internet for apt and pip (home Wi-Fi or Ethernet). The hotspot takes over
 #     wlan0 in the LAST step, so run this from the Pi's own terminal, not over Wi-Fi SSH.
 #
-# Run on the Pi:  bash ~/haven_hub/pi/setup.sh
-# Change the network with:  HAVEN_SSID=... HAVEN_PASS=... bash pi/setup.sh
-# (then update WIFI_SSID / WIFI_PASS in haven_gas_node.ino and haven_aqi_unit.ino to match)
+# Run on the Pi:  HAVEN_PASS='<hotspot password, 8+ chars>' bash ~/haven_hub/pi/setup.sh
+#   (optionally HAVEN_SSID=... too; default HavenHub). Put the same name and password in
+#   wifi_secrets.h in both sketch folders (copy wifi_secrets.example.h).
 # Internet for the cloud link (USB Wi-Fi adapter = wlan1; HavenHub stays on wlan0):
 #   HAVEN_UPLINK_SSID="your wifi" HAVEN_UPLINK_PASS="password" bash pi/setup.sh
 # Then add ~/.haven/cloud.env (see code/cloud/README.md).
@@ -20,7 +20,13 @@
 set -euo pipefail
 HUB_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 SSID="${HAVEN_SSID:-HavenHub}"
-PASS="${HAVEN_PASS:-havenhub123}"
+PASS="${HAVEN_PASS:-}"
+if [ ${#PASS} -lt 8 ]; then
+  echo "Set the hotspot password (8 or more characters), for example:"
+  echo "  HAVEN_PASS='your-password' bash $0"
+  echo "There is no built-in password: this repository is public."
+  exit 1
+fi
 UPLINK_SSID="${HAVEN_UPLINK_SSID:-}"
 UPLINK_PASS="${HAVEN_UPLINK_PASS:-}"
 

@@ -490,11 +490,11 @@ def test_rain_endpoints_log_what_people_see(tmp_path, monkeypatch):
     assert r["raining"] is True and r["reading"]["value"] == 1.6 and r["reading"]["source"] == "NOAA MRMS"
     c.get("/api/rain")
     assert len(calls) == 1                                  # a second ask within 2 minutes reuses the reading
-    r = c.post("/api/rain/check", json={"raining": False, "by": "Aino"}).get_json()
+    r = c.post("/api/rain/check", json={"raining": False, "by": "Tester"}).get_json()
     assert r["agree"] is False and r["seen"] is False
     ev = [e for e in events if e.get("kind") == "rain_check"][-1]
     assert ev["seen"] is False and ev["radar"] is True and ev["rate"] == 1.6 and ev["agree"] is False
-    assert ev["file"].endswith("035600.grib2.gz") and ev["by"] == "Aino"
+    assert ev["file"].endswith("035600.grib2.gz") and ev["by"] == "Tester"
     assert c.post("/api/rain/check", json={"raining": "yes"}).status_code == 400
     haven_hub.EVENT_LISTENERS.remove(events.append)
 
