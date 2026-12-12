@@ -63,6 +63,10 @@ mkdir -p "$ARD/haven_gas_node" "$ARD/haven_aqi_unit"
 rsync -a "$REPO/code/arduino/haven_gas_node/" "$ARD/haven_gas_node/"
 rsync -a "$REPO/code/arduino/haven_aqi_unit/" "$ARD/haven_aqi_unit/"
 echo "Hub, dashboard, Pi scripts and both sketches updated on the Mac."
+for sk in haven_gas_node haven_aqi_unit; do
+  # the Wi-Fi password is kept out of git: each sketch folder needs its own wifi_secrets.h (kept by rsync)
+  [ -f "$ARD/$sk/wifi_secrets.h" ] || echo "NOTE: $ARD/$sk has no wifi_secrets.h yet: copy wifi_secrets.example.h there to wifi_secrets.h and set the HavenHub password before flashing."
+done
 
 # ---------------------------------------------------------------- 3
 step "3/5 Building the dashboard"

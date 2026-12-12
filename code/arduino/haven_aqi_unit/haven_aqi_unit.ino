@@ -29,8 +29,13 @@
 #define NO_ERROR 0
 
 // ---------------- CONFIG: edit these ----------------
-const char* WIFI_SSID = "HavenHub";                          // the Pi's own hotspot (pi/setup.sh)
-const char* WIFI_PASS = "havenhub123";
+// Wi-Fi name and password live in wifi_secrets.h next to this file, which git ignores. First time:
+// copy wifi_secrets.example.h to wifi_secrets.h and put in the HavenHub password (pi/setup.sh).
+#if __has_include("wifi_secrets.h")
+#include "wifi_secrets.h"
+#else
+#error "No wifi_secrets.h: copy wifi_secrets.example.h to wifi_secrets.h in this sketch folder and set the Wi-Fi password"
+#endif
 const char* HUB_HOST  = "haven";                             // the Pi's hostname: found as haven.local
 const char* HUB_IP    = "10.42.0.1";                         // the Pi on HavenHub is always 10.42.0.1 (set "" to find it as haven.local)
 const uint16_t HUB_PORT = 5000;

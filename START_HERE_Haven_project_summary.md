@@ -1,6 +1,6 @@
 # Haven: project summary and handoff (as of 2026-11-16)
 
-Paste or attach this file at the start of a new Claude chat, together with `Haven_transcript.md` and the `code/` folder, so Claude knows where the project stands. The code is on GitHub at `ainohaha/haven-sense`; the newest work is on the branch `claude/haven-project-onboarding-a1c6vm` (not merged into `main` yet).
+Paste or attach this file at the start of a new Claude chat, together with the `code/` folder, so Claude knows where the project stands. The code is on GitHub at `ainohaha/haven-sense`; the newest work is on the branch `claude/haven-project-onboarding-a1c6vm` (not merged into `main` yet).
 
 **To Claude:** this is the Haven project for a Harvard phygital course. Work from the current code in `code/`. Don't start new sketches from scratch. **Never remove BOS (the camera gas-plume detection).** It is the core of the design.
 
@@ -14,7 +14,7 @@ Haven is a home gas and air-safety system with three parts.
 |---|---|---|
 | **Gas node** | Seeed XIAO ESP32S3 Sense (camera) | Has a CO sensor (DFRobot SEN0466, I2C on D4/D5), a methane sensor (Fermion SEN0565 MEMS, analog on D0), a MAX98357A amp + speaker (D8/D9/D10) and an RGB LED (R D6, G D3, B D1). It streams grayscale camera frames to the hub for **BOS** (background-oriented schlieren), which detects visible gas plumes. If the hub goes silent for 15 s, it runs its own BOS as a fallback. |
 | **AQI unit ("the bird")** | XIAO ESP32S3 + Sensirion SEN66 (Adafruit breakout, I2C D4/D5) | A detachable unit measuring PM2.5, CO2, VOC, NOx, temperature and RH. It posts JSON to the hub every 2 s. |
-| **Pi hub** | Raspberry Pi 5 + touchscreen | Runs a Flask backend on port 5000 and a React kiosk dashboard. It hosts its own Wi-Fi hotspot, **HavenHub** (password `havenhub123`), at **10.42.0.1**. |
+| **Pi hub** | Raspberry Pi 5 + touchscreen | Runs a Flask backend on port 5000 and a React kiosk dashboard. It hosts its own Wi-Fi hotspot, **HavenHub** (its password is the one `pi/setup.sh` was run with; the firmware reads it from `wifi_secrets.h`, see `wifi_secrets.example.h`), at **10.42.0.1**. |
 
 Pi details:
 - Username: `haventeam`
@@ -29,8 +29,8 @@ Both boards are currently set to device `node-kids` / `aqi-kids`, in room `kids_
 
 | What | Path |
 |---|---|
-| Gas node (bird) sketch | `~/Documents/Arduino/haven_gas_node/` with `haven_gas_node.ino`, `bos_node.h` and `canary_audio.h` (all three are needed; `sync_dashboard.command` copies them; repo: `code/arduino/haven_gas_node/`) |
-| AQI unit (nest) sketch | `~/Documents/Arduino/haven_aqi_unit/` with `haven_aqi_unit.ino` and `led_state.h` (the room light; repo: `code/arduino/haven_aqi_unit/`) |
+| Gas node (bird) sketch | `~/Documents/Arduino/haven_gas_node/` with `haven_gas_node.ino`, `bos_node.h`, `canary_audio.h` and your own `wifi_secrets.h` (copied from `wifi_secrets.example.h`, kept out of git; all four are needed; `sync_dashboard.command` copies them; repo: `code/arduino/haven_gas_node/`) |
+| AQI unit (nest) sketch | `~/Documents/Arduino/haven_aqi_unit/` with `haven_aqi_unit.ino`, `led_state.h` (the room light) and your own `wifi_secrets.h` (from `wifi_secrets.example.h`, kept out of git; repo: `code/arduino/haven_aqi_unit/`) |
 | Hub backend (Flask) | `~/Documents/haven_hub/backend/haven_hub.py` |
 | Hub BOS detector | `~/Documents/haven_hub/backend/bos.py` |
 | Hub cloud link (Supabase) | `~/Documents/haven_hub/backend/cloud.py` |
@@ -41,7 +41,6 @@ Both boards are currently set to device `node-kids` / `aqi-kids`, in room `kids_
 | Dashboard (React/Vite) | `~/Documents/haven_hub/src/` (App.tsx, hub.ts, cloud.ts, index.css) and `public/` (manifest, sw.js, icons). The built files are in `dist/`. The build setup (index.html, main.tsx, vite config, lockfile, `public/assets/` Figma images) is only on the Mac, not in the repo. |
 | Pi installer | `~/Documents/haven_hub/pi/setup.sh` (also kiosk.sh) |
 | One-click Pi updater | `~/Desktop/Update Haven Pi.command` (the Mac must be on HavenHub) |
-| Course docs | `~/Desktop/Harvard/phygital/` |
 
 Copies of all the code are in `code/` next to this file.
 
@@ -147,13 +146,13 @@ Why: the old detector could never see a lighter or spray demo. A hand or aerosol
 **NOT yet done:**
 
 1. **The new hub code and dashboard have not reached the Pi.** The user still sees the old version: black boxes, no camera buttons, too sensitive. The attempt to copy over SSH failed (the commands were run on the Pi instead of the Mac).
-2. **The Mac can't join HavenHub.** macOS keeps asking for a "WPA3 password", and `havenhub123` doesn't work. Cause: the Pi hotspot advertises WPA2/WPA3 with PMF, which the Pi's Wi-Fi chip handles badly, so the boards connect but the Mac doesn't.
+2. **The Mac can't join HavenHub.** macOS keeps asking for a "WPA3 password", and the hotspot password doesn't work. Cause: the Pi hotspot advertises WPA2/WPA3 with PMF, which the Pi's Wi-Fi chip handles badly, so the boards connect but the Mac doesn't.
 
    **Fix: run on the Pi itself, with a USB keyboard** (Alt+F4, then Ctrl+Alt+T):
    ```
-   sudo nmcli connection modify HavenHub wifi-sec.key-mgmt wpa-psk wifi-sec.pmf disable wifi-sec.psk havenhub123 && sudo nmcli connection up HavenHub
+   sudo nmcli connection modify HavenHub wifi-sec.key-mgmt wpa-psk wifi-sec.pmf disable wifi-sec.psk '<your hotspot password>' && sudo nmcli connection up HavenHub
    ```
-   - If an old "aino-phone" connection exists from an earlier test, run `sudo nmcli connection delete aino-phone` and `sudo nmcli connection modify HavenHub connection.autoconnect yes`.
+   - If an old phone-hotspot connection exists from an earlier test, delete it with `sudo nmcli connection delete <its name>` and `sudo nmcli connection modify HavenHub connection.autoconnect yes`.
    - `pi/setup.sh` now includes `wifi-sec.pmf disable` for future installs.
    - Alternative: an Ethernet cable from the Pi to the Mac, then `ssh haventeam@haven.local`.
 3. **After the Mac is on HavenHub:**
@@ -233,7 +232,7 @@ Without them the advice stays empty, by design. Rain comes from NOAA radar (MRMS
 - **2026-11-09:** dashboard replaced with the "Home Air Quality Monitor" Figma Make screens, wired to live data. The architecture changed to two boards (gas node + AQI bird) and a Flask hub. BOS was briefly dropped by a pasted design and **restored at the user's insistence**. Pi flashed and set up with `setup.sh`; the HavenHub hotspot is up.
 - **2026-11-11:**
   - Debugged "no sensor data". The sensors were warming up, and the hub IP was hard-coded.
-  - Tried the phone hotspot "aino phone", then went back to HavenHub.
+  - Tried a phone hotspot, then went back to HavenHub.
   - Fixed BOS false alarms: frozen-change re-learn, motion rejection, 2 s confirm.
   - New alarm rule (plume + gas).
   - Square, flipped camera; plain/fullscreen buttons; whole-view BOS; lower sensitivity.
